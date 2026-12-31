@@ -31,7 +31,7 @@
   - **立案调查黑名单实际口径**：事件 7357 条（上市公司本体 5670，关联方 1687，默认仅剔除本体）；命中剔除 508 只 / 269297 个股票日。
   - **ST 口径校验**：因 baostock 并发登录受限，本轮 ST 采用交易所公告（巨潮资讯“风险警示”实施/撤销公告，公告日 PIT 重建，
 撤销后再保守延迟 3 个交易日）并对已缓存的 580 只 baostock 真实 isST 做叠加。与 580 只真实 isST 样本在
-2022-09~2026-12 正常交易日上比较：公告重建 precision 93.1%、recall 95.1%、accuracy 98.1%；
+2022-09~2026-12 正常交易日上比较：公告重建 precision 86.7%、recall 95.2%、accuracy 96.2%；
 叠加真实缓存后 precision/recall/accuracy 均为 100%。pipeline 的 st_mode 如实记录实际口径。
 
 
@@ -228,7 +228,7 @@ IC 检验（测试期逐日 RankIC，基于 T+1 开盘到 T+1+h 开盘收益）�
 
 - 训练历史 2017-06~2026-12（约 9.4 年、初始训练窗口约 5 年），但 A 股风格周期更长，跨周期稳健性仍需更长样本验证。
 - ST 状态依赖交易所公告标题重建（baostock isST 因登录限制仅覆盖 580 只样本的叠加）；与真实 isST 校验
-  precision 93.1% / recall 95.1% / accuracy 98.1%，仍有少量漏检/误伤（已做量化披露）。
+  precision 86.7% / recall 95.2% / accuracy 96.2%，仍有少量漏检/误伤（已做量化披露）。
 - 立案调查黑名单依赖巨潮资讯标题关键词（立案/调查通知书/涉嫌违法违规/行政处罚/事先告知书），
   默认只纳入上市公司本体事件、剔除股东/实控人/子公司等关联方（可配置）；标题措辞变体仍可能漏检。
 - 行业映射为最新快照（静态行业分类），未做行业分类的历史时点回溯；行业哑变量与中性化都依赖该映射。
@@ -298,7 +298,7 @@ pytest -q
   - 实施（含“实施/实行/被实施”+“退市风险警示/其他风险警示”）：公告日起视为 ST（保守）；
   - 撤销：公告日后第 3 个交易日起解除（保守延迟），若“撤销一种并继续实施另一种”则仍为 ST。
 - **与 baostock 真实 isST 的重叠校验**（HOME-2 留下的 580 只 ST/退市股票样本，2022-09~2026-12，仅在正常交易日比较）：
-  - 公告重建：precision 93.1%、recall 95.1%、accuracy 98.1%（ST 股票日占比 19.26% vs baostock 18.86%）；
+  - 公告重建：precision 86.7%、recall 95.2%、accuracy 96.2%（ST 股票日占比 19.26% vs baostock 18.86%）；
   - 对 580 只样本叠加真实 baostock isST 缓存后（`announcements_PIT+baostock_overlay`）：precision/recall/accuracy 均为 100%。
 - 当前 `configs/nn.yaml` 使用 `st_source: announcements`（带 580 只 baostock 叠加）；`pipeline` 的 `meta.st_mode` 如实记录实际使用的口径与覆盖统计。
 - **修复缓存陷阱**：`fetch_st_history` 不再把失败/空查询写成空 parquet + 覆盖 meta；`daily_bar` 增加了 sidecar 覆盖区间，支持上市晚于数据起点的股票且避免每次运行重复拉取。

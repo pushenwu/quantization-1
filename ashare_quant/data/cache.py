@@ -61,12 +61,12 @@ def _empty_marker_covers(path: Path, start: str, end: str) -> bool:
     try:
         txt = mp.read_text(encoding="utf-8").strip()
         if not txt:
-            return True
+            return False
         m = __import__("json").loads(txt)
         lo, hi = str(m.get("start", "")), str(m.get("end", ""))
         return bool(lo and hi and lo <= start and hi >= end)
     except Exception:  # noqa: BLE001
-        return True
+        return False
 
 
 def _write_table(df: pd.DataFrame, path: Path) -> None:

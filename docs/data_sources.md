@@ -48,7 +48,7 @@
   - 实施（含“实施/实行/被实施”+“退市风险警示/其他风险警示”）：公告日起视为 ST（保守）；
   - 撤销：公告日后第 3 个交易日起解除（保守延迟），若“撤销一种并继续实施另一种”则仍为 ST。
 - **与 baostock 真实 isST 的重叠校验**（HOME-2 留下的 580 只 ST/退市股票样本，2022-09~2026-12，仅在正常交易日比较）：
-  - 公告重建：precision 93.1%、recall 95.1%、accuracy 98.1%（ST 股票日占比 19.26% vs baostock 18.86%）；
+  - 公告重建：precision 86.7%、recall 95.2%、accuracy 96.2%（ST 股票日占比 19.26% vs baostock 18.86%）；
   - 对 580 只样本叠加真实 baostock isST 缓存后（`announcements_PIT+baostock_overlay`）：precision/recall/accuracy 均为 100%。
 - 当前 `configs/nn.yaml` 使用 `st_source: announcements`（带 580 只 baostock 叠加）；`pipeline` 的 `meta.st_mode` 如实记录实际使用的口径与覆盖统计。
 - **修复缓存陷阱**：`fetch_st_history` 不再把失败/空查询写成空 parquet + 覆盖 meta；`daily_bar` 增加了 sidecar 覆盖区间，支持上市晚于数据起点的股票且避免每次运行重复拉取。
