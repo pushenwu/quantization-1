@@ -16,6 +16,7 @@ data:
   fetch_investigation: true          # 缺失/未覆盖时自动用巨潮全文检索补齐立案/处罚公告
   st_source: announcements          # ST 状态来源：baostock isST（每日）| announcements（交易所公告 PIT 重建）| auto
   fetch_st_events: true            # 缺失/未覆盖时自动拉取 ST 实施/撤销公告
+  st_history_start: "2005-01-01"   # ST 状态无到期时间，需从足够早的历史建立初始状态
   st_removal_delay_days: 3         # 撤销风险警示公告后再保守延迟 3 个交易日解除
   universe:
     exclude_st: true

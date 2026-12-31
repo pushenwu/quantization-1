@@ -467,7 +467,12 @@ def cmd_nn(args) -> None:
     # 仅使用主 horizon（5 日）的种子平均作为单尺度消融对照
     h0 = int(data.primary_horizon)
     h0_models = [cross_section_pct_rank(sc) for k, sc in nn_models.items() if f"_h{h0}_" in k]
-    nn_h0_score = (sum(m.fillna(0.0) for m in h0_models) / float(len(h0_models))) if h0_models else nn_score
+    if h0_models:
+        h0_sum = sum(m.fillna(0.0) for m in h0_models)
+        h0_valid = sum(m.notna() for m in h0_models) > 0
+        nn_h0_score = (h0_sum / float(len(h0_models))).where(h0_valid, np.nan)
+    else:
+        nn_h0_score = nn_score
 
     cache_pred = Path(cfg["data"]["cache_dir"]) / "nn"
     cache_pred.mkdir(parents=True, exist_ok=True)
@@ -523,6 +528,7 @@ def cmd_nn(args) -> None:
         for k in ("commission", "stamp_tax", "slippage"):
             base = float(pt.get(k, cfg_c["backtest"].get(k, 0.0)))
             pt[k] = base * mult
+        pt["min_commission"] = float(pt.get("min_commission", cfg_c["backtest"].get("min_commission", 5.0))) * mult
         rc = run_portfolio_backtest(nn_score, bundle.eligible, panels, ds, cfg_c)
         cost_rows.append({
             "成本倍数": mult,

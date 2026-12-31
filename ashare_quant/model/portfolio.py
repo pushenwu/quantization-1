@@ -93,6 +93,7 @@ def run_portfolio_backtest(
     max_ind_w = float(pf.get("max_industry_weight", 1.0))
     max_per_ind = top_n if max_ind_w >= 1.0 else max(1, int(np.floor(top_n * max_ind_w)))
     commission = float(pf.get("commission", cfg["backtest"].get("commission", 0.00025)))
+    min_commission = float(pf.get("min_commission", cfg["backtest"].get("min_commission", 5.0)))
     stamp = float(pf.get("stamp_tax", cfg["backtest"].get("stamp_tax", 0.0005)))
     slippage = float(pf.get("slippage", cfg["backtest"].get("slippage", 0.001)))
     buffer = float(pf.get("limit_buffer", cfg["backtest"].get("limit_buffer", 0.005)))
@@ -233,7 +234,7 @@ def run_portfolio_backtest(
                     sell_px = float(open_[i, j]) * (1.0 - slippage)
                     qty = shares.pop(c)
                     gross = qty * sell_px
-                    fee = max(gross * commission, 5.0) + gross * stamp
+                    fee = max(gross * commission, min_commission) + gross * stamp
                     cash += gross - fee
                     basis = cost_basis.pop(c, sell_px)
                     realized_pnls.append((sell_px - basis) * qty - fee)
@@ -245,7 +246,8 @@ def run_portfolio_backtest(
                     shares[c] * _open_val(i, code_pos[c]) for c in shares if c not in tset
                 )
                 invest_budget = max(exposure * est_equity - non_target_val, 0.0)
-                per_name = invest_budget / n_target if n_target else 0.0
+                # 以完整篮子 top_n 为分母：行业上限导致目标数不足时不把剩余预算重新归一化，保留现金
+                per_name = invest_budget / max(top_n, n_target) if n_target else 0.0
                 for c in targets:
                     if c not in shares:
                         continue
@@ -264,7 +266,7 @@ def run_portfolio_backtest(
                     if qty <= 0:
                         continue
                     gross = qty * sell_px
-                    fee = max(gross * commission, 5.0) + gross * stamp
+                    fee = max(gross * commission, min_commission) + gross * stamp
                     cash += gross - fee
                     basis = cost_basis.get(c, sell_px)
                     realized_pnls.append((sell_px - basis) * qty - fee)
@@ -280,7 +282,7 @@ def run_portfolio_backtest(
                     shares[c] * _open_val(i, code_pos[c]) for c in shares if c not in tset
                 )
                 invest_budget = max(exposure * est_equity - non_target_val, 0.0)
-                per_name = invest_budget / n_target if n_target else 0.0
+                per_name = invest_budget / max(top_n, n_target) if n_target else 0.0
                 for c in targets:
                     j = code_pos[c]
                     if not _can_buy(i, j):
@@ -295,7 +297,7 @@ def run_portfolio_backtest(
                     if qty <= 0:
                         continue
                     gross = qty * buy_px
-                    fee = max(gross * commission, 5.0)
+                    fee = max(gross * commission, min_commission)
                     if gross + fee > cash:
                         continue
                     cash -= gross + fee
@@ -316,7 +318,7 @@ def run_portfolio_backtest(
                 qty = shares.pop(c)
                 sell_px = px * (1.0 - slippage) if px > 0 else 0.0
                 gross = qty * sell_px
-                fee = (max(gross * commission, 5.0) + gross * stamp) if gross > 0 else 0.0
+                fee = (max(gross * commission, min_commission) + gross * stamp) if gross > 0 else 0.0
                 cash += max(gross - fee, 0.0)
                 basis = cost_basis.pop(c, sell_px)
                 realized_pnls.append((sell_px - basis) * qty - fee)

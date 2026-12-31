@@ -64,6 +64,23 @@ def _strip_tags(s: str) -> str:
     return re.sub(r"<[^>]+>", "", s or "").strip()
 
 
+def normalize_scope(ev: pd.DataFrame) -> pd.DataFrame:
+    """为旧缓存补全 scope 列（无 scope 或空值按标题规则重建）。"""
+    if ev is None or not len(ev):
+        return ev
+    out = ev.copy()
+    if "scope" not in out.columns:
+        out["scope"] = out["title"].map(classify_scope)
+    else:
+        scope = out["scope"].astype("string")
+        miss = scope.isna() | (scope.str.strip() == "")
+        if miss.any():
+            out["scope"] = scope.mask(miss, out.loc[miss, "title"].map(classify_scope))
+        else:
+            out["scope"] = scope
+    return out
+
+
 def _cninfo_search(keyword: str, start: str, end: str, page_size: int = 30, max_pages: int | None = None) -> list[dict]:
     import requests
 
@@ -145,7 +162,7 @@ def fetch_investigation_events(
             if lo <= start and hi >= end:
                 df = pd.read_parquet(out_path)
                 df["date"] = pd.to_datetime(df["date"])
-                return df
+                return normalize_scope(df)
         except Exception:  # noqa: BLE001
             pass
     rows: list[dict] = []
@@ -169,9 +186,7 @@ def investigation_stats(events: pd.DataFrame, dates: pd.DatetimeIndex, codes: li
     """黑名单事件的量化统计（用于报告披露命中/排除数量）。"""
     if events is None or not len(events):
         return {"total": 0, "issuer": 0, "related": 0, "masked_stock_days": 0, "masked_codes": 0}
-    ev = events.copy()
-    if "scope" not in ev.columns:
-        ev["scope"] = ev["title"].map(classify_scope)
+    ev = normalize_scope(events)
     stats = {
         "total": int(len(ev)),
         "issuer": int((ev["scope"] == "issuer").sum()),
@@ -214,6 +229,7 @@ def load_investigation_events(cache_dir: Path, start: str, end: str) -> pd.DataF
     ev = pd.read_parquet(p)
     if not len(ev):
         return ev
+    ev = normalize_scope(ev)
     ev["date"] = pd.to_datetime(ev["date"])
     ev = ev[(ev["date"] >= pd.Timestamp(start)) & (ev["date"] <= pd.Timestamp(end))].reset_index(drop=True)
     return ev
@@ -238,14 +254,14 @@ def build_blacklist_mask(
     mask = pd.DataFrame(False, index=dates, columns=codes)
     if events is None or not len(events):
         return mask
-    ev = events.copy()
+    ev = normalize_scope(events)
     ev["date"] = pd.to_datetime(ev["date"])
     allowed = {"investigation"}
     if include_penalty:
         allowed.add("penalty")
     ev = ev[ev["event_type"].isin(allowed)]
-    if not include_related and "scope" in ev.columns:
-        ev = ev[(ev["scope"].astype(str) == "issuer") | (ev["scope"].isna())]
+    if not include_related:
+        ev = ev[ev["scope"].astype(str) == "issuer"]
     if not len(ev):
         return mask
     code_pos = {str(c): i for i, c in enumerate(codes)}

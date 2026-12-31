@@ -53,6 +53,22 @@ def _read_table(path: Path) -> pd.DataFrame | None:
     return None
 
 
+def _empty_marker_covers(path: Path, start: str, end: str) -> bool:
+    """判断 .empty 负缓存是否覆盖请求区间；旧的无内容标记按全区间处理。"""
+    mp = path.with_suffix(".empty")
+    if not mp.exists():
+        return False
+    try:
+        txt = mp.read_text(encoding="utf-8").strip()
+        if not txt:
+            return True
+        m = __import__("json").loads(txt)
+        lo, hi = str(m.get("start", "")), str(m.get("end", ""))
+        return bool(lo and hi and lo <= start and hi >= end)
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def _write_table(df: pd.DataFrame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -231,8 +247,6 @@ class AkshareSource:
         code = normalize_code(code)
         adj = {"qfq": "qfq", "hfq": "hfq", "none": "", "": ""}.get(adjust, adjust)
         path = self.cache_dir / "bars" / (adj or "raw") / f"{code}.parquet"
-        if not refresh and path.with_suffix(".empty").exists():
-            return pd.DataFrame(columns=BAR_COLUMNS)
         if not refresh:
             cached = _read_table(path)
             if cached is not None and len(cached):
@@ -261,6 +275,8 @@ class AkshareSource:
                 if start_ok and end_ok:
                     m = cached[(cached["date"] >= start) & (cached["date"] <= end)]
                     return m.reset_index(drop=True)
+            if _empty_marker_covers(path, start, end):
+                return pd.DataFrame(columns=BAR_COLUMNS)
         chain = self.bar_source
         if chain == "auto":
             order = ["em", "sina", "tx"]
@@ -295,6 +311,12 @@ class AkshareSource:
             merged = merged.drop_duplicates(subset=["date"], keep="last").sort_values("date")
             out = merged
         _write_table(out, path)
+        empty_marker = path.with_suffix(".empty")
+        if empty_marker.exists():
+            try:
+                empty_marker.unlink()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             import json as _json
             meta_path = path.with_suffix(".meta.json")
@@ -325,9 +347,10 @@ class AkshareSource:
             try:
                 df = self.daily_bar(code, start, end, adjust=adjust, refresh=force)
                 if df is None or not len(df):
-                    # 无行情（未上市/长期停牌等）写空标记，避免每次重试
-                    (adj_dir / f"{normalize_code(code)}.empty").parent.mkdir(parents=True, exist_ok=True)
-                    (adj_dir / f"{normalize_code(code)}.empty").write_text("", encoding="utf-8")
+                    # 无行情（未上市/长期停牌等）写带覆盖区间的空标记，避免每次重试
+                    mp = adj_dir / f"{normalize_code(code)}.empty"
+                    mp.parent.mkdir(parents=True, exist_ok=True)
+                    mp.write_text(__import__("json").dumps({"start": start, "end": end}), encoding="utf-8")
                 return code, df, None
             except Exception as exc:  # noqa: BLE001
                 return code, None, f"{type(exc).__name__}: {exc}"
@@ -347,8 +370,7 @@ class AkshareSource:
             for c in codes:
                 adj = {"qfq": "qfq", "hfq": "hfq", "none": "", "": ""}.get(adjust, adjust)
                 p = self.cache_dir / "bars" / (adj or "raw") / f"{normalize_code(c)}.parquet"
-                empty_marker = p.with_suffix(".empty")
-                if _read_table(p) is None and not empty_marker.exists():
+                if _read_table(p) is None and not _empty_marker_covers(p, start, end):
                     missing.append(c)
                 else:
                     try:

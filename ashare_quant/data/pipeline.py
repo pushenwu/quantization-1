@@ -172,7 +172,8 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
                     load_st_events,
                 )
 
-                st_lookback = (pd.Timestamp(start) - pd.DateOffset(years=3)).strftime("%Y-%m-%d")
+                # ST 状态无到期时间，需从足够早的历史建立初始状态（可用 st_history_start 配置）
+                st_lookback = str(dc.get("st_history_start") or (pd.Timestamp(start) - pd.DateOffset(years=10)).strftime("%Y-%m-%d"))
                 st_events_cache = cache_dir / "st_events" / "events.meta.json"
                 covered = False
                 if st_events_cache.exists():
@@ -182,7 +183,7 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
                         covered = lo <= st_lookback and hi >= end
                     except Exception:  # noqa: BLE001
                         covered = False
-                if refresh or not covered or bool(dc.get("fetch_st_events", False)):
+                if refresh or (not covered and bool(dc.get("fetch_st_events", True))):
                     try:
                         fetch_st_events(cache_dir, st_lookback, end, refresh=refresh)
                     except Exception as exc:  # noqa: BLE001
