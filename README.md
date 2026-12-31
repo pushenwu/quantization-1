@@ -33,6 +33,10 @@ python -m ashare_quant pipeline --config configs/default.yaml --out reports
 
 # 8) 单元测试
 python -m pytest -q
+
+# 9) 神经网络选股模型（PyTorch MLP + walk-forward + 主板/ST/立案调查 PIT 股票池 + 低换手因果风控）
+python -m ashare_quant fetch-investigation --config configs/nn.yaml   # 抓取立案/处罚公告（可选，缓存已存在时自动读取）
+python -m ashare_quant nn --config configs/nn.yaml --out reports       # 约 10 分钟（CPU），产出 reports/nn_report.md|html
 ```
 
 命令行入口：`python -m ashare_quant fetch|factor|backtest|report|pipeline`，配置用 YAML（`configs/default.yaml`），所有参数（日期、权重、Top-N、调仓周期、成本、股票池过滤）均可在 YAML 中修改。
@@ -116,7 +120,8 @@ python -m pytest -q
    - 涨速用日频 OHLC 近似（未接入分钟线；接口预留）；
    - 事件类数据以公告日期为准；同日多行事件（如多指标预告）会叠加计分，未按报告期做覆盖去重；
    - 涨跌停判定用前复权涨跌幅 + 0.5% buffer 近似，未使用交易所精确涨跌停价；
-   - 历史上“先 ST 后摘帽”的股票未纳入 ST 状态拉取候选（候选集合 = 当前/最后简称含 ST/退 或区间内退市的股票），因此这类股票在其历史 ST 期间可能仍被当作普通股票交易；
+   - 默认配置现已拉取全市场每日 isST（`data.universe.st_all_codes: true`，5379 只，含曾 ST 后摘帽的股票）；早期版本仅覆盖候选集合，已补齐；
+   - 神经网络版新增：立案调查/处罚公告来自巨潮资讯全文检索（标题关键词匹配），未命中措辞变体可能漏检；行政处罚默认不纳入黑名单（可配置）；
    - 创业板/科创板 ST 股涨跌停阈值按 20%/30%（与交易所规则一致），主板 ST 为 5%。
 
 ---
@@ -163,12 +168,21 @@ ashare_quant/
     event_factor.py       # 事件冲击分（方向×强度×衰减）
     preprocess.py         # MAD 去极值 / z-score / 行业+市值中性化
     registry.py           # 因子注册、预处理、综合打分、股票池
+  ml/
+    dataset.py            # NN 特征面板与未来 h 日 rank 标签（含标签可得日）
+    walkforward.py        # 严格 walk-forward MLP 训练/预测 + 岭回归对照
+  data/
+    universe.py           # 主板板块规则
+    investigation.py      # 立案/处罚公告抓取与 PIT 黑名单
   model/
     ic.py                 # IC/RankIC/ICIR、五分位分层
     composite.py          # Top-N 候选股
     backtest.py           # T+1 回测引擎
+    portfolio.py          # 低换手组合引擎（buffer / 趋势过滤 / 波动率目标）
     report.py             # Markdown / HTML 报告
+    nn_report.py          # 神经网络报告
 configs/default.yaml
+configs/nn.yaml           # 神经网络选股配置（主板、ST/立案调查、风控）
 docs/data_sources.md      # 数据源可用性探测表
 reports/                  # 端到端运行产出的示例报告、净值、交易、候选股清单
 tests/                    # 单元测试（含未来函数检查与离线端到端 smoke test）
@@ -200,6 +214,39 @@ tests/                    # 单元测试（含未来函数检查与离线端到�
 
 ---
 
+## 7.5 神经网络选股模型（`configs/nn.yaml`）
+
+在原有因子面板上新增神经网络打分与低换手风控组合，严格按 walk-forward 样本外验证：
+
+- **模型**：PyTorch MLP（`[128, 64]`，LayerNorm + ReLU + Dropout 0.15，MSE，AdamW，早停依据验证集日度 RankIC）。
+  输入 = 36 个已有因子（逐日横截面 MAD/z-score/中性化）+ 行业哑变量；标签 = 未来 5 日（T+1 开盘买入 → T+1+h 开盘卖出）收益的横截面 rank。
+- **walk-forward**：每季度重训（扩展窗口，13 个 fold）；任一训练日标签的可得日必须早于测试期起点，拟合段与验证段之间留 h+1 日 embargo；
+  标准化参数只用训练段拟合；测试期只前向预测。对应实现：`ashare_quant/ml/dataset.py`、`ashare_quant/ml/walkforward.py`。
+- **股票池（逐日 PIT）**：沪深主板（`60xxxx/000xxx/001xxx`，含 2021 年并入深主板的 `002/003`，配置 `main_board_include_002`），
+  排除创业板 300/301、科创板 688/689、北交所；逐日剔除 ST/*ST（baostock 每日 isST 覆盖全部 5379 只面板股票，含曾 ST 后摘帽）；
+  逐日剔除立案调查/被证监会调查股票（巨潮资讯公告全文检索，公告日当日起默认 24 个月冷却期，只使用公告日 ≤ T 的公告）；实现在 `ashare_quant/data/investigation.py` 与 `factors/registry.py::compute_eligible`。
+- **组合与因果风控**：Top60 等权、15 日调仓、持仓缓冲（仍在 Top90 内保留）、沪深300 MA120 趋势过滤（跌破时仓位系数 0.5）、
+  20% 目标波动率缩放（只用 ≤T 的历史净值）；T 日收盘信号 T+1 开盘成交，涨停不买/跌停不卖/停牌不动，佣金+印花税+滑点，前复权。
+  实现在 `ashare_quant/model/portfolio.py`。
+
+**样本外结果（2023-12-25 ~ 2026-12-25，728 交易日，未在测试集上调参）**：
+
+| 模型 | 5日 RankIC | ICIR | 年化收益 | 最大回撤 | 夏普 | 年换手 | 超额 vs 沪深300 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **nn_mlp（主模型）** | 0.0716 | 0.692 | **3.20%** | **−18.85%** | 0.266 | 21.6 | −2.26% |
+| ridge_same_features（同特征线性） | 0.0701 | 0.497 | 0.20% | −19.34% | 0.083 | 17.1 | −5.26% |
+| linear_composite（原线性合成） | 0.0577 | 0.528 | −0.97% | −25.99% | 0.037 | 20.3 | −6.43% |
+
+- **目标达成情况**：最大回撤 −18.85% **达标（<25%）**；年化收益 3.20% **未达标（<8%）**，如实报告。
+  分年：2024 +5.91%、2025 +11.21%、2026 −8.38%；平均仓位系数 0.77。神经网络打分在样本外 RankIC 与组合收益上均优于线性对照，
+  但 2024~2026 主板整体偏弱（沪深300 年化 5.47%、中证1000 1.16%，2026 年主要指数跌 17%~24%）叠加交易成本，未达到 8% 年化目标。
+- **报告与产物**：`reports/nn_report.md` / `nn_report.html`（口径、fold 切分、消融、风控、指标、残余风险）、
+  `nn_summary.json`、`nn_equity.csv`、`nn_trades.csv`、`nn_holdings.csv`、`nn_folds.csv`、`nn_ic_table.csv`、`nn_ablation.csv`、`nn_exposures.csv`、`nn_top_candidates.csv`。
+- **数据缓存**：`data/cache/st/{code}.parquet`（全市场每日 isST，5379 只）、`data/cache/investigation/events.parquet`（立案/处罚公告事件）、
+  `data/cache/nn/nn_score.parquet`、`ridge_score.parquet`（最新一次 walk-forward 预测）。
+
+---
+
 ## 8. 测试
 
 ```bash
@@ -210,3 +257,6 @@ python -m pytest -q
 - `tests/test_ic_backtest.py`：IC/分层计算、涨跌停阈值、T+1 执行、交易成本影响
 - `tests/test_no_lookahead.py`：截断数据重算因子逐值比对、未来价格扰动不影响历史因子、事件因子只用已公告事件
 - `tests/test_e2e_synthetic.py`：离线合成数据端到端流水线（不联网）
+- `tests/test_nn_pit.py`：主板股票池规则、ST/立案调查 PIT 剔除（公告日前不剔除、冷却期、行政处罚开关）、
+  未来价格扰动不影响历史标签、walk-forward fold embargo、修改测试期未来标签不改变测试期预测、
+  组合 T+1 执行、因果暴露、buffer 降换手

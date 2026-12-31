@@ -29,3 +29,14 @@
 - akshare 与 baostock 均为免费、免 token 数据源；本项目代码内不含任何账号或 token。
 - 所有拉取到的数据都落盘到 `data/cache/`（parquet，按标的/类别分片），断网可复现。
 - 若需 Tushare，可在 `ashare_quant/data/` 下新增适配器并通过环境变量 `TUSHARE_TOKEN` 注入，当前未默认启用。
+
+## 神经网络版新增数据源（2026-12-31）
+
+| 接口/数据源 | 用途 | 探测结果 | 本项目的处理 |
+| --- | --- | --- | --- |
+| 巨潮资讯全文检索 `http://www.cninfo.com.cn/new/fulltextSearch/full` | 立案调查 / 行政处罚公告 | 可用（关键词“立案”“行政处罚”“事先告知书”，每页 30 条，约 1s/页） | `python -m ashare_quant fetch-investigation` 拉取 2019-09 ~ 2026-12，按公告发布日（北京时间）作为事件日，筛选标题命中“立案/被调查/调查通知书/涉嫌违法违规”的记录；缓存 `data/cache/investigation/events.parquet` |
+| `baostock.query_history_k_data_plus`（`isST`） | 每日 ST 状态（全市场） | 可用（约 0.2s/只） | 神经网络版默认 `st_all_codes: true`，覆盖全部 5379 只面板股票（含历史上曾 ST 后摘帽的股票），缓存 `data/cache/st/{code}.parquet` |
+
+说明：
+- 立案调查黑名单是 **PIT** 的：只从公告发布日当天起生效，冷却期默认 24 个月（`data.universe.investigation_cooldown_months`）。
+- 公告标题措辞变体可能造成漏检（残余风险）；`exclude_penalty: true` 可把行政处罚/事先告知书也纳入冷却期。

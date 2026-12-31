@@ -27,6 +27,7 @@ class Dataset:
     st_codes: set = field(default_factory=set)
     st_daily: pd.DataFrame | None = None
     stock_basic: pd.DataFrame | None = None
+    investigation_events: pd.DataFrame | None = None
     meta: dict[str, Any] = field(default_factory=dict)
 
 
@@ -124,18 +125,21 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
         try:
             from ashare_quant.data.pit import fetch_st_history, st_mask_from_long
 
-            # 只需对“当前/最后简称含 ST/退”或“区间内退市”的股票拉取每日 isST；
-            # 其余股票按非 ST 处理（残余局限：历史上曾 ST 后又摘帽的股票无法识别）。
-            st_candidates = set(_st_codes_from_names(stock_list))
-            if basic is not None:
-                from ashare_quant.utils import normalize_code as _nc
+            # 每日 isST 覆盖全部面板股票（含历史上曾 ST 后摘帽的股票），已缓存的断点复用；
+            # 若关闭 st_all_codes，则只对“当前/最后简称含 ST/退”或“区间内退市”的股票拉取。
+            if bool(u.get("st_all_codes", True)):
+                st_candidates = list(panel_codes)
+            else:
+                st_candidates = set(_st_codes_from_names(stock_list))
+                if basic is not None:
+                    from ashare_quant.utils import normalize_code as _nc
 
-                b2 = basic[(basic["type"] == "1")].copy()
-                b2["code"] = b2["code"].map(_nc)
-                st_candidates |= _st_codes_from_names(b2.rename(columns={"code_name": "name"}))
-                dl = b2[(b2["outDate"] != "") & (b2["outDate"] >= start) & (b2["outDate"] <= end)]
-                st_candidates |= set(dl["code"].astype(str))
-            st_candidates = [c for c in panel_codes if c in st_candidates]
+                    b2 = basic[(basic["type"] == "1")].copy()
+                    b2["code"] = b2["code"].map(_nc)
+                    st_candidates |= _st_codes_from_names(b2.rename(columns={"code_name": "name"}))
+                    dl = b2[(b2["outDate"] != "") & (b2["outDate"] >= start) & (b2["outDate"] <= end)]
+                    st_candidates |= set(dl["code"].astype(str))
+                st_candidates = [c for c in panel_codes if c in st_candidates]
             logger.info("需拉取每日 ST 状态的候选股票: %d 只", len(st_candidates))
             st_long = fetch_st_history(cache_dir, st_candidates, start, end, refresh=refresh)
             dates_idx = pd.DatetimeIndex(pd.to_datetime(calendar))
@@ -166,6 +170,24 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
         except Exception as exc:  # noqa: BLE001
             logger.warning("THS 概念指数失败: %s", exc)
 
+    # --- 立案调查/处罚公告（PIT 黑名单数据源），优先读本地缓存 ---
+    inv_events = None
+    try:
+        from ashare_quant.data.investigation import fetch_investigation_events, load_investigation_events
+
+        inv_events = load_investigation_events(cache_dir, start, end)
+        if not len(inv_events) and bool(dc.get("fetch_investigation", False)):
+            inv_events = fetch_investigation_events(
+                cache_dir, start, end, workers=int(dc.get("workers", 8)), refresh=refresh
+            )
+        if inv_events is not None and len(inv_events):
+            inv_events = inv_events[
+                (inv_events["date"] >= pd.Timestamp(start)) & (inv_events["date"] <= pd.Timestamp(end))
+            ].reset_index(drop=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("立案调查公告读取失败: %s", exc)
+        inv_events = None
+
     st_codes = _st_codes_from_names(stock_list)
     meta = {
         "source": "akshare",
@@ -182,6 +204,8 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
         "failures": failures[:50],
         "events_rows": int(len(events)),
         "industry_rows": int(len(industry_map)),
+        "investigation_events": int(len(inv_events)) if inv_events is not None else 0,
+        "st_codes_covered": int(len(st_candidates)) if st_daily is not None else 0,
     }
     return Dataset(
         bars=bars,
@@ -195,5 +219,6 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
         st_codes=st_codes,
         st_daily=st_daily,
         stock_basic=basic,
+        investigation_events=inv_events,
         meta=meta,
     )

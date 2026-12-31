@@ -1,0 +1,135 @@
+# 神经网络选股配置：沪深主板、逐日剔除 ST 与立案调查（PIT）、低换手因果风控组合
+data:
+  source: akshare
+  start_date: "2022-09-01"
+  end_date: "2026-12-25"
+  adjust: qfq
+  cache_dir: data/cache
+  workers: 8
+  bar_source: auto
+  max_retries: 3
+  retry_wait: 1.5
+  benchmark: sh000300
+  benchmark2: sh000905
+  ths_industry: false
+  ths_concepts: []
+  fetch_investigation: false
+  universe:
+    exclude_st: true
+    exclude_bj: true
+    st_all_codes: true                 # 每日 isST 覆盖全部面板股票（含曾 ST 后摘帽）
+    main_board_only: true              # 只持有沪深主板
+    main_board_include_002: true       # 2021 年中小板并入深主板，002/003 按深主板口径纳入
+    exclude_investigation: true        # 立案调查/被证监会调查 PIT 黑名单
+    investigation_cooldown_months: 24  # 公告日当日起 24 个月冷却期
+    exclude_penalty: false             # 行政处罚/事先告知书是否也剔除（默认关闭，仅剔除立案调查）
+    penalty_cooldown_months: 12
+    min_list_days: 60
+    min_avg_amount: 20000000.0
+    min_price: 1.0
+
+backtest:
+  start_date: "2023-12-25"
+  end_date: "2026-12-25"
+  warmup_start: "2022-12-01"
+  top_n: 60
+  rebalance_days: 15
+  initial_capital: 1000000.0
+  commission: 0.00025
+  stamp_tax: 0.0005
+  slippage: 0.001
+  limit_buffer: 0.005
+
+nn:
+  label_horizon_days: 5
+  train_start_date: "2022-12-01"
+  retrain_months: 3             # 每季度重训一次（扩展窗口）
+  val_frac: 0.15                # 训练时间轴最后 15% 交易日作验证集（早停）
+  train_window_months: 0        # 0 = 扩展窗口
+  use_industry: true
+  industry_dummies: 24
+  feature_lag_days: 0
+  hidden: [128, 64]
+  dropout: 0.15
+  activation: relu
+  lr: 0.001
+  weight_decay: 0.0001
+  batch_size: 4096
+  max_epochs: 20
+  patience: 4
+  seed: 42
+  max_train_samples: 800000
+  tuning_notes: |
+    模型超参数（隐藏层 128/64、dropout 0.15、lr 1e-3、weight_decay 1e-4、20 epoch 早停 patience 4）
+    与组合规则（Top60 等权、15 日调仓、buffer 1.5、沪深300 MA120 趋势过滤 0.5 仓位、20% 波动率目标）
+    均为事前设定的通用默认值；早停与 Ridge alpha 只在每个 fold 内部的验证集上选择，测试期只做前向预测。
+    本次运行后**没有**根据 2023-12-25~2026-12-25 的样本外结果回头调参（首轮 walk-forward 结果即报告结果）。
+  result_analysis: |
+    样本外结论：最大回撤 −18.85% 达到 <25% 目标，年化收益 3.20% 未达到 >8% 目标。
+    - 打分本身是有效的：NN 测试期 5 日 RankIC 均值 0.0716、ICIR 0.692（t=18.6），显著高于线性合成模型（0.0577）与同特征岭回归（0.0701），
+      NN 组合年化 3.20% 也高于岭回归 0.20% 与线性合成 −0.97%，说明神经网络从已有因子中提取了非线性信息。
+    - 收益未达 8% 的主因是 2024~2026 年主板整体环境偏弱（沪深300 年化 5.47%、中证1000 仅 1.16%，2026 年主要指数下跌 17%~24%）：
+      策略 2024 +5.91%、2025 +11.21%、2026 −8.38%，平均仓位系数 0.77（趋势过滤与波动率目标在下跌段降仓）。
+    - 年换手 21.6 倍（含再平衡双边成交额），交易成本对收益有拖累；但换手已从上一版的 85 倍大幅下降。
+    - 按“不在测试集上调参”的约束，未针对测试期提高仓位或放宽过滤去凑 8% 目标；如需追求更高收益，应在新的独立样本上前置设定参数后再验证。
+  risks: |
+    - 训练可用历史较短（2022-12 起约 1 年初始训练窗口），模型只经历了 2024-2026 三种市场状态，跨周期稳健性有限。
+    - 行业映射为最新快照（静态行业分类），未做行业分类的历史时点回溯；行业哑变量与中性化都依赖该映射。
+    - 立案调查黑名单依赖巨潮资讯公告标题关键词（“立案/被调查/调查通知书/涉嫌违法违规”），
+      未命中标题措辞变体或公告数据缺失的日期可能漏检；行政处罚（事先告知书/罚款）默认未纳入黑名单（可通过 exclude_penalty 开启）。
+      此外，立案公告可能涉及子公司/参股公司，当前口径按上市公司公告主体剔除，偏保守。
+    - ST 判定使用 baostock 每日 isST，已覆盖全部 5379 只面板股票（含曾 ST 后摘帽）；但退市整理期股票的流动性与极端价格无法完全模拟。
+    - 回测按前复权价格、收盘信号 T+1 开盘成交近似，未模拟冲击成本、成交量限制与分红税；实际交易滑点可能更大。
+    - 神经网络在横截面 rank 标签上训练，对结构性市场风格切换（如 2026 年大盘下行）敏感；
+      趋势过滤与波动率目标会降低仓位，在 V 型反转中可能踏空。
+    - 样本外仅 3 年，年化收益 3.20% 与最大回撤 −18.85% 均有较大统计误差，不能外推为未来收益保证。
+factors:
+  event:
+    half_life_days: 10
+    earnings_lookback_days: 90
+  weights:
+    event_score: 0.2
+    vol_20: -0.05
+    vol_anomaly: -0.05
+    atr_ratio_14: -0.05
+    max_drawdown_60: 0.05
+    downside_vol_20: -0.05
+    speed_5: -0.1
+    speed_accel: -0.08
+    close_pos_5: -0.07
+    intraday_strength_5: -0.05
+    ind_mom_20: -0.08
+    rel_strength_20: -0.12
+    ind_amount_growth: -0.05
+  families:
+    event: ["event_score"]
+    volatility: ["vol_20", "vol_anomaly", "atr_ratio_14", "max_drawdown_60", "downside_vol_20"]
+    speed: ["speed_5", "speed_accel", "close_pos_5", "intraday_strength_5"]
+    sector: ["ind_mom_20", "rel_strength_20", "ind_amount_growth"]
+  ic_forward_days: 5
+
+portfolio:
+  start_date: "2023-12-25"
+  end_date: "2026-12-25"
+  warmup_start: "2022-12-01"
+  top_n: 60
+  rebalance_days: 15
+  buffer_ratio: 1.5
+  initial_capital: 1000000.0
+  commission: 0.00025
+  stamp_tax: 0.0005
+  slippage: 0.001
+  limit_buffer: 0.005
+  min_exposure: 0.2
+  max_exposure: 1.0
+  trend_filter:
+    enabled: true
+    index: sh000300
+    ma_window: 120
+    bear_exposure: 0.5
+  vol_target:
+    enabled: true
+    target_vol: 0.20
+    window: 20
+    min_exposure: 0.3
+    max_exposure: 1.0

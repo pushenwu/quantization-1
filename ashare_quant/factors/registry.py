@@ -42,7 +42,7 @@ def _static_exclusions(dataset: Dataset, cfg: dict[str, Any], codes: list[str]) 
 
 
 def compute_eligible(dataset: Dataset, panels: dict[str, pd.DataFrame], cfg: dict[str, Any]) -> pd.DataFrame:
-    """逐日可交易股票池（PIT）：非 ST（快照黑名单）、上市满 N 日、T 日有成交、价格/流动性达标。"""
+    """逐日可交易股票池（PIT）：主板限制、非 ST（逐日 isST）、非立案调查冷却期、上市满 N 日、T 日有成交、价格/流动性达标。"""
     u = cfg["data"].get("universe", {})
     close = panels["close"]
     amount = panels["amount"]
@@ -58,15 +58,37 @@ def compute_eligible(dataset: Dataset, panels: dict[str, pd.DataFrame], cfg: dic
         & (amt20 >= float(u.get("min_avg_amount", 0.0)))
         & (close >= float(u.get("min_price", 0.0)))
     )
+    # 板块限制：只保留沪深主板（可按配置决定是否含原中小板 002/003）
+    if bool(u.get("main_board_only", False)):
+        from ashare_quant.data.universe import is_main_board
+
+        include_002 = bool(u.get("main_board_include_002", True))
+        allow = pd.Series({c: is_main_board(c, include_002=include_002) for c in codes})
+        ok = ok.loc[:, allow.reindex(ok.columns).fillna(False).values]
     # ST 状态按日判断（PIT）：当日被实施风险警示的股票不可买入；无每日状态时退回静态快照黑名单
     st_daily = getattr(dataset, "st_daily", None)
     if u.get("exclude_st", True):
         if st_daily is not None and len(st_daily):
-            stm = st_daily.reindex(index=close.index, columns=close.columns).fillna(False).astype(bool)
+            stm = st_daily.reindex(index=close.index, columns=ok.columns).fillna(False).astype(bool)
             ok = ok & (~stm)
         elif getattr(dataset, "st_codes", None):
             ok = ok & (~ok.columns.isin(dataset.st_codes))
+    # 立案调查/处罚公告 PIT 黑名单：公告日 d 起 cooldown 个月内不可买（只用 d<=T 的公告）
+    if bool(u.get("exclude_investigation", False)):
+        from ashare_quant.data.investigation import build_blacklist_mask
+
+        inv_events = getattr(dataset, "investigation_events", None)
+        inv_mask = build_blacklist_mask(
+            inv_events,
+            pd.DatetimeIndex(close.index),
+            list(ok.columns),
+            cooldown_months=int(u.get("investigation_cooldown_months", 24)),
+            include_penalty=bool(u.get("exclude_penalty", False)),
+            penalty_cooldown_months=int(u.get("penalty_cooldown_months", 12)),
+        )
+        ok = ok & (~inv_mask)
     keep = [c for c in codes if c not in excl]
+    keep = [c for c in keep if c in ok.columns]
     return ok[keep]
 
 
