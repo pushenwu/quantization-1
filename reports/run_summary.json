@@ -1,0 +1,270 @@
+{
+  "metrics": {
+    "total_return": -0.17961343994164414,
+    "annualized_return": -0.06632388999527039,
+    "annualized_volatility": 0.2885115259006258,
+    "sharpe": -0.09410323146796949,
+    "max_drawdown": -0.43543580855496256,
+    "calmar": -0.15231611340227824,
+    "daily_win_rate": 0.48626373626373626,
+    "n_days": 728,
+    "annualized_turnover": 85.341887501808,
+    "n_trades": 7949,
+    "trade_win_rate": 0.45016826300802487
+  },
+  "benchmark_metrics": {
+    "sh000300": {
+      "total_return": 0.16591460188662954,
+      "annualized_return": 0.05465081272810335,
+      "annualized_volatility": 0.18440628733782444,
+      "sharpe": 0.3800745577349817,
+      "max_drawdown": -0.229545554264735,
+      "calmar": 0.2380826450904579,
+      "daily_win_rate": 0.5082417582417582,
+      "n_days": 728,
+      "excess_annualized_return": -0.12097470272337374,
+      "information_ratio": -0.4676858446395853
+    },
+    "sh000905": {
+      "total_return": 0.18858443665780866,
+      "annualized_return": 0.06171428698441117,
+      "annualized_volatility": 0.26602561063427416,
+      "sharpe": 0.3572732696182027,
+      "max_drawdown": -0.35078175769171027,
+      "calmar": 0.17593357017912456,
+      "daily_win_rate": 0.5,
+      "n_days": 728,
+      "excess_annualized_return": -0.12803817697968156,
+      "information_ratio": -0.6515411146245472
+    },
+    "sh000852": {
+      "total_return": 0.03395385344418478,
+      "annualized_return": 0.011641264015085806,
+      "annualized_volatility": 0.2941727419064629,
+      "sharpe": 0.18634823834396622,
+      "max_drawdown": -0.38229348015794196,
+      "calmar": 0.03045111836664412,
+      "daily_win_rate": 0.5315934065934066,
+      "n_days": 728,
+      "excess_annualized_return": -0.0779651540103562,
+      "information_ratio": -0.47927431804399057
+    }
+  },
+  "params": {
+    "start_date": "2023-12-25",
+    "end_date": "2026-12-25",
+    "warmup_start": "2022-12-01",
+    "warmup_end": "2023-12-22",
+    "top_n": 30,
+    "rebalance_days": 5,
+    "commission": 0.00025,
+    "stamp_tax": 0.0005,
+    "slippage": 0.001,
+    "initial_capital": 1000000.0,
+    "execution": "T 日收盘算信号，T+1 开盘成交",
+    "price_adjust": "qfq",
+    "n_days": 728,
+    "n_signals": 146,
+    "universe_size_mean": 4869.615384615385,
+    "latest_signal_date": "2026-12-25",
+    "weights": {
+      "event_score": 0.2,
+      "vol_20": -0.05,
+      "vol_anomaly": -0.05,
+      "atr_ratio_14": -0.05,
+      "max_drawdown_60": 0.05,
+      "downside_vol_20": -0.05,
+      "speed_5": -0.1,
+      "speed_accel": -0.08,
+      "close_pos_5": -0.07,
+      "intraday_strength_5": -0.05,
+      "ind_mom_20": -0.08,
+      "rel_strength_20": -0.12,
+      "ind_amount_growth": -0.05
+    }
+  },
+  "yearly": {
+    "2023": 0.021626977005187564,
+    "2024": 0.17061301286434927,
+    "2025": 0.026136947315410275,
+    "2026": -0.3314906099455822
+  },
+  "meta": {
+    "source": "akshare",
+    "st_mode": "daily_isST",
+    "universe_mode": "pit_including_delisted_and_st",
+    "n_delisted_in_period": 154,
+    "adjust": "qfq",
+    "start": "2022-09-01",
+    "end": "2026-12-25",
+    "n_stocks_fetched": 5379,
+    "n_failures": 0,
+    "failures": [],
+    "events_rows": 130783,
+    "industry_rows": 5567,
+    "n_bars": 5320588,
+    "backtest_date": "2026-12-25"
+  },
+  "breadth_snapshot": {
+    "advance": 712.0,
+    "decline": 4450.0,
+    "advance_ratio": 0.13793103396892548,
+    "limit_up": 30.0,
+    "limit_up_ratio": 0.005578281823545694,
+    "total_amount": 1226399809536.0
+  },
+  "quintile_composite": {
+    "name": "综合打分",
+    "group_mean": {
+      "1": -0.001256324613160846,
+      "2": 0.0034529239856609436,
+      "3": 0.003858554755935574,
+      "4": 0.0038107052068396567,
+      "5": 0.0033468211233568133
+    },
+    "long_short_mean": 0.0046031457356069064,
+    "long_short_annualized": 0.2319985450745881,
+    "long_short_win_rate": 0.5878284923928078,
+    "long_short_sharpe": 1.505500710535812
+  },
+  "robustness": [
+    {
+      "name": "composite",
+      "mid_date": "2025-07-01",
+      "ic_first": 0.06890429252154474,
+      "icir_first": 0.6032142735216263,
+      "ic_second": 0.05368249424843803,
+      "icir_second": 0.5002403742194818,
+      "sign_consistent": true
+    },
+    {
+      "name": "family_event",
+      "mid_date": "2025-07-01",
+      "ic_first": 0.004715565227948003,
+      "icir_first": 0.08868711628645763,
+      "ic_second": 0.006384258614729352,
+      "icir_second": 0.21156791019346624,
+      "sign_consistent": true
+    },
+    {
+      "name": "family_volatility",
+      "mid_date": "2025-07-01",
+      "ic_first": 0.04328623761897329,
+      "icir_first": 0.2198264441753374,
+      "ic_second": 0.045157609130737866,
+      "icir_second": 0.2560848035874892,
+      "sign_consistent": true
+    },
+    {
+      "name": "family_speed",
+      "mid_date": "2025-07-01",
+      "ic_first": 0.04593057674237231,
+      "icir_first": 0.35663391638724323,
+      "ic_second": 0.019971161340649145,
+      "icir_second": 0.17283151430678606,
+      "sign_consistent": true
+    },
+    {
+      "name": "family_sector",
+      "mid_date": "2025-07-01",
+      "ic_first": 0.06581261671962213,
+      "icir_first": 0.36547295517850814,
+      "ic_second": 0.05518744007218933,
+      "icir_second": 0.33215288291332357,
+      "sign_consistent": true
+    }
+  ],
+  "config": {
+    "data": {
+      "source": "akshare",
+      "start_date": "2022-09-01",
+      "end_date": "2026-12-25",
+      "adjust": "qfq",
+      "cache_dir": "data/cache",
+      "workers": 8,
+      "bar_source": "auto",
+      "max_retries": 3,
+      "retry_wait": 1.5,
+      "benchmark": "sh000300",
+      "benchmark2": "sh000905",
+      "synthetic_seed": 42,
+      "ths_industry": true,
+      "ths_concepts": [
+        "人工智能",
+        "芯片概念",
+        "新能源汽车",
+        "机器人概念",
+        "低空经济",
+        "算力租赁",
+        "光伏概念",
+        "军工",
+        "创新药",
+        "数据要素"
+      ],
+      "universe": {
+        "exclude_st": true,
+        "exclude_bj": true,
+        "min_list_days": 60,
+        "min_avg_amount": 20000000.0,
+        "min_price": 1.0
+      }
+    },
+    "backtest": {
+      "start_date": "2023-12-25",
+      "end_date": "2026-12-25",
+      "warmup_start": "2022-12-01",
+      "top_n": 30,
+      "rebalance_days": 5,
+      "initial_capital": 1000000.0,
+      "commission": 0.00025,
+      "stamp_tax": 0.0005,
+      "slippage": 0.001,
+      "limit_buffer": 0.005
+    },
+    "factors": {
+      "event": {
+        "half_life_days": 10,
+        "earnings_lookback_days": 90
+      },
+      "weights": {
+        "event_score": 0.2,
+        "vol_20": -0.05,
+        "vol_anomaly": -0.05,
+        "atr_ratio_14": -0.05,
+        "max_drawdown_60": 0.05,
+        "downside_vol_20": -0.05,
+        "speed_5": -0.1,
+        "speed_accel": -0.08,
+        "close_pos_5": -0.07,
+        "intraday_strength_5": -0.05,
+        "ind_mom_20": -0.08,
+        "rel_strength_20": -0.12,
+        "ind_amount_growth": -0.05
+      },
+      "families": {
+        "event": [
+          "event_score"
+        ],
+        "volatility": [
+          "vol_20",
+          "vol_anomaly",
+          "atr_ratio_14",
+          "max_drawdown_60",
+          "downside_vol_20"
+        ],
+        "speed": [
+          "speed_5",
+          "speed_accel",
+          "close_pos_5",
+          "intraday_strength_5"
+        ],
+        "sector": [
+          "ind_mom_20",
+          "rel_strength_20",
+          "ind_amount_growth"
+        ]
+      },
+      "ic_forward_days": 5
+    }
+  }
+}
