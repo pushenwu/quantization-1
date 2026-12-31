@@ -109,16 +109,28 @@ class AkshareSource:
         _write_table(df, path)
         return df
 
-    def trade_calendar(self, refresh: bool = False) -> pd.DatetimeIndex:
+    def trade_calendar(
+        self, start: str | None = None, end: str | None = None, refresh: bool = False
+    ) -> pd.DatetimeIndex:
         path = self.cache_dir / "meta" / "trade_calendar.parquet"
+        cal = None
         if not refresh:
             cached = _read_table(path)
             if cached is not None and len(cached):
-                return pd.DatetimeIndex(pd.to_datetime(cached["trade_date"]))
-        df = self._call(self.ak.tool_trade_date_hist_sina, what="tool_trade_date_hist_sina")
-        df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
-        _write_table(df, path)
-        return pd.DatetimeIndex(pd.to_datetime(df["trade_date"]))
+                cal = pd.DatetimeIndex(pd.to_datetime(cached["trade_date"]))
+                lo, hi = cal.min(), cal.max()
+                if (start and lo > pd.Timestamp(start)) or (end and hi < pd.Timestamp(end)):
+                    cal = None
+        if cal is None:
+            df = self._call(self.ak.tool_trade_date_hist_sina, what="tool_trade_date_hist_sina")
+            df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
+            _write_table(df, path)
+            cal = pd.DatetimeIndex(pd.to_datetime(df["trade_date"]))
+        if start:
+            cal = cal[cal >= pd.Timestamp(start)]
+        if end:
+            cal = cal[cal <= pd.Timestamp(end)]
+        return cal
 
     # ---------------- 日线行情 ----------------
     def _normalize_bars(self, df: pd.DataFrame, code: str) -> pd.DataFrame:
@@ -223,10 +235,13 @@ class AkshareSource:
             cached = _read_table(path)
             if cached is not None and len(cached):
                 cached["date"] = cached["date"].astype(str)
-                m = cached[(cached["date"] >= start) & (cached["date"] <= end)]
-                if len(m) and m["date"].max() >= min(end, _today_str()):
+                lo, hi = cached["date"].min(), cached["date"].max()
+                # 缓存必须覆盖所请求区间（尾部允许 5 个自然日的非交易日容差），否则重新拉取并合并
+                end_ok = hi >= (pd.Timestamp(end) - pd.Timedelta(days=5)).strftime("%Y-%m-%d")
+                start_ok = lo <= start
+                if start_ok and end_ok:
+                    m = cached[(cached["date"] >= start) & (cached["date"] <= end)]
                     return m.reset_index(drop=True)
-                return m.reset_index(drop=True)
         chain = self.bar_source
         if chain == "auto":
             order = ["em", "sina", "tx"]
@@ -323,13 +338,26 @@ class AkshareSource:
         return all_df.reset_index(drop=True), failures
 
     # ---------------- 指数 ----------------
-    def index_daily(self, symbol: str = "sh000300", refresh: bool = False) -> pd.DataFrame:
+    def index_daily(
+        self, symbol: str = "sh000300", start: str | None = None, end: str | None = None, refresh: bool = False
+    ) -> pd.DataFrame:
         path = self.cache_dir / "index" / f"{symbol}.parquet"
-        if not refresh:
-            cached = _read_table(path)
-            if cached is not None and len(cached):
-                cached["date"] = cached["date"].astype(str)
-                return cached
+        cached = None if refresh else _read_table(path)
+        need_fetch = cached is None or not len(cached)
+        if not need_fetch:
+            cached["date"] = cached["date"].astype(str)
+            lo, hi = cached["date"].min(), cached["date"].max()
+            if start and lo > start:
+                need_fetch = True
+            if end and hi < (pd.Timestamp(end) - pd.Timedelta(days=5)).strftime("%Y-%m-%d"):
+                need_fetch = True
+        if not need_fetch:
+            m = cached
+            if start:
+                m = m[m["date"] >= start]
+            if end:
+                m = m[m["date"] <= end]
+            return m.reset_index(drop=True)
         df = self._call(self.ak.stock_zh_index_daily, symbol=symbol, what=f"stock_zh_index_daily {symbol}")
         out = df.rename(columns={"date": "date"}).copy()
         out["date"] = pd.to_datetime(out["date"]).dt.strftime("%Y-%m-%d")
@@ -389,14 +417,34 @@ class AkshareSource:
         return raw[["code", "industry"]].drop_duplicates("code")
 
     # ---------------- THS 板块指数 ----------------
+    def _covered_by_meta(self, meta_path: Path, start: str, end: str) -> bool:
+        import json
+
+        if not meta_path.exists():
+            return False
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return False
+        return meta.get("start", "9999") <= start and meta.get("end", "0000") >= end
+
+    def _write_meta(self, meta_path: Path, start: str, end: str, extra: dict | None = None) -> None:
+        import json
+
+        meta = {"start": start, "end": end}
+        if extra:
+            meta.update(extra)
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
     def ths_industry_indices(self, start: str, end: str, refresh: bool = False) -> pd.DataFrame:
         """同花顺行业板块指数日线（板块动量与资金流）。"""
         path = self.cache_dir / "ths" / "industry_indices.parquet"
-        if not refresh:
+        if not refresh and self._covered_by_meta(path.with_suffix(".meta.json"), start, end):
             cached = _read_table(path)
             if cached is not None and len(cached):
                 cached["date"] = cached["date"].astype(str)
-                return cached
+                return cached[(cached["date"] >= start) & (cached["date"] <= end)]
         names = self._call(self.ak.stock_board_industry_name_ths, what="ths industry name")
         frame_list = names["name"].tolist()
 
@@ -438,17 +486,21 @@ class AkshareSource:
             return pd.DataFrame(columns=["date", "board", "close", "volume", "amount"])
         out = pd.concat(frames, ignore_index=True)
         _write_table(out, path)
+        self._write_meta(path.with_suffix(".meta.json"), start, end)
         return out
 
     def ths_concept_indices(
         self, concepts: list[str], start: str, end: str, refresh: bool = False
     ) -> pd.DataFrame:
-        path = self.cache_dir / "ths" / "concept_indices.parquet"
-        if not refresh:
+        import hashlib
+
+        key = hashlib.md5("|".join(concepts).encode("utf-8")).hexdigest()[:8]
+        path = self.cache_dir / "ths" / f"concept_indices_{key}.parquet"
+        if not refresh and self._covered_by_meta(path.with_suffix(".meta.json"), start, end):
             cached = _read_table(path)
             if cached is not None and len(cached):
                 cached["date"] = cached["date"].astype(str)
-                return cached
+                return cached[(cached["date"] >= start) & (cached["date"] <= end)]
         frames = []
         for name in concepts:
             try:
@@ -479,6 +531,7 @@ class AkshareSource:
             return pd.DataFrame(columns=["date", "board", "close", "volume", "amount"])
         out = pd.concat(frames, ignore_index=True)
         _write_table(out, path)
+        self._write_meta(path.with_suffix(".meta.json"), start, end, {"concepts": list(concepts)})
         return out
 
 

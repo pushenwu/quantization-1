@@ -25,6 +25,8 @@ class Dataset:
     ths_industry: pd.DataFrame = field(default_factory=lambda: pd.DataFrame())
     ths_concept: pd.DataFrame = field(default_factory=lambda: pd.DataFrame())
     st_codes: set = field(default_factory=set)
+    st_daily: pd.DataFrame | None = None
+    stock_basic: pd.DataFrame | None = None
     meta: dict[str, Any] = field(default_factory=dict)
 
 
@@ -43,24 +45,44 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
         return make_synthetic_dataset(cfg)
 
     src = AkshareSource(cfg)
+    cache_dir = Path(dc["cache_dir"])
     stock_list = src.stock_list(refresh=refresh)
-    calendar = src.trade_calendar(refresh=refresh)
-    calendar = calendar[(calendar >= pd.Timestamp(start)) & (calendar <= pd.Timestamp(end))]
+    calendar = src.trade_calendar(start=start, end=end, refresh=refresh)
 
-    prep_dir = Path(dc["cache_dir"]) / "prepared"
-    prep_path = prep_dir / f"bars_{start}_{end}_{adjust}.parquet"
+    # --- point-in-time 股票池：区间内曾上市交易的全部 A 股（含期间退市、含 ST） ---
+    u = dc.get("universe", {})
+    exclude_bj = bool(u.get("exclude_bj", True))
+    basic = None
+    try:
+        from ashare_quant.data.pit import a_share_codes_in_period, fetch_stock_basic
+
+        basic = fetch_stock_basic(cache_dir, refresh=refresh)
+        codes_master = a_share_codes_in_period(basic, start, end, exclude_bj=exclude_bj)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("baostock 股票基础信息失败，退回当前股票列表: %s", exc)
+        codes_master = stock_list["code"].astype(str).tolist()
+        if exclude_bj:
+            codes_master = [c for c in codes_master if not (c.startswith(("4", "8")) or c.startswith("92"))]
+
+    # 名称表（含已退市股票的曾用名/最后简称）
+    name_map = dict(zip(stock_list["code"].astype(str), stock_list["name"]))
+    if basic is not None:
+        b = basic[basic["type"] == "1"].copy()
+        b["code"] = b["code"].astype(str).str.zfill(6)
+        for c, n in zip(b["code"], b["code_name"]):
+            name_map.setdefault(str(c), str(n))
+    stock_list = pd.DataFrame({"code": list(name_map.keys()), "name": list(name_map.values())})
+
+    prep_dir = cache_dir / "prepared"
+    import hashlib
+
+    sel_key = hashlib.md5(f"pit|bj{int(exclude_bj)}|{start}|{end}".encode("utf-8")).hexdigest()[:8]
+    prep_path = prep_dir / f"bars_{start}_{end}_{adjust}_pit_{sel_key}.parquet"
     bars = None if refresh else _read_table(prep_path)
     failures: list[dict] = []
     if bars is None or not len(bars):
-        codes = stock_list["code"].astype(str).tolist()
-        st = _st_codes_from_names(stock_list)
-        u = dc.get("universe", {})
-        if u.get("exclude_bj", True):
-            codes = [c for c in codes if not (c.startswith(("4", "8")) or c.startswith("92"))]
-        if u.get("exclude_st", True):
-            codes = [c for c in codes if c not in st]
-        logger.info("拉取全市场日线: %d 只 (%s ~ %s, adjust=%s)", len(codes), start, end, adjust)
-        bars, failures = src.fetch_all_bars(codes, start, end, adjust=adjust, force=refresh)
+        logger.info("拉取全市场日线（含退市/ST）: %d 只 (%s ~ %s, adjust=%s)", len(codes_master), start, end, adjust)
+        bars, failures = src.fetch_all_bars(codes_master, start, end, adjust=adjust, force=refresh)
         if len(bars):
             _write_table(bars, prep_path)
     if len(bars):
@@ -70,7 +92,7 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
     indices: dict[str, pd.DataFrame] = {}
     for sym in [dc.get("benchmark", "sh000300"), dc.get("benchmark2", "sh000905"), "sh000852"]:
         try:
-            df = src.index_daily(sym, refresh=refresh)
+            df = src.index_daily(sym, start=start, end=end, refresh=refresh)
             df["date"] = df["date"].astype(str)
             indices[sym] = df
         except Exception as exc:  # noqa: BLE001
@@ -85,6 +107,33 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
     events = EventFetcher(src, start, end).fetch_all(
         force=refresh, include_management_change=bool(dc.get("include_management_change", False))
     )
+
+    # --- point-in-time 每日 ST 状态 ---
+    st_daily = None
+    st_long = None
+    panel_codes = sorted(bars["code"].unique().tolist()) if len(bars) else []
+    if bool(u.get("exclude_st", True)) or True:
+        try:
+            from ashare_quant.data.pit import fetch_st_history, st_mask_from_long
+
+            # 只需对“当前/最后简称含 ST/退”或“区间内退市”的股票拉取每日 isST；
+            # 其余股票按非 ST 处理（残余局限：历史上曾 ST 后又摘帽的股票无法识别）。
+            st_candidates = set(_st_codes_from_names(stock_list))
+            if basic is not None:
+                b2 = basic[(basic["type"] == "1")].copy()
+                b2["code"] = b2["code"].astype(str).str.zfill(6)
+                st_candidates |= _st_codes_from_names(b2.rename(columns={"code_name": "name"}))
+                dl = b2[(b2["outDate"] != "") & (b2["outDate"] >= start) & (b2["outDate"] <= end)]
+                st_candidates |= set(dl["code"].astype(str))
+            st_candidates = [c for c in panel_codes if c in st_candidates]
+            logger.info("需拉取每日 ST 状态的候选股票: %d 只", len(st_candidates))
+            st_long = fetch_st_history(cache_dir, st_candidates, start, end, refresh=refresh)
+            dates_idx = pd.DatetimeIndex(pd.to_datetime(calendar))
+            st_daily = st_mask_from_long(st_long, dates_idx, panel_codes)
+            logger.info("每日 ST 状态面板: %s，ST 股票日占比 %.3f%%",
+                        st_daily.shape, 100.0 * float(st_daily.values.mean()) if st_daily.size else 0.0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("每日 ST 状态拉取失败，退回快照口径: %s", exc)
 
     # THS 板块指数接口对长区间不稳定（分页/历史深度受限），只取近一年用于板块动量快照
     ths_start = (pd.Timestamp(end) - pd.Timedelta(days=400)).strftime("%Y-%m-%d")
@@ -101,8 +150,14 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
         except Exception as exc:  # noqa: BLE001
             logger.warning("THS 概念指数失败: %s", exc)
 
+    st_codes = _st_codes_from_names(stock_list)
     meta = {
         "source": "akshare",
+        "st_mode": "daily_isST" if st_daily is not None else "snapshot_fallback",
+        "universe_mode": "pit_including_delisted_and_st",
+        "n_delisted_in_period": int(
+            (basic[(basic["type"] == "1") & (basic["outDate"] != "") & (basic["outDate"] >= start) & (basic["outDate"] <= end)].shape[0])
+        ) if basic is not None else 0,
         "adjust": adjust,
         "start": start,
         "end": end,
@@ -121,6 +176,8 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
         events=events,
         ths_industry=ths_ind,
         ths_concept=ths_con,
-        st_codes=_st_codes_from_names(stock_list),
+        st_codes=st_codes,
+        st_daily=st_daily,
+        stock_basic=basic,
         meta=meta,
     )

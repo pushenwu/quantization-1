@@ -72,3 +72,21 @@ def test_backtest_costs_reduce_returns():
     cfg2["backtest"]["slippage"] = 0.0
     r2 = run_backtest(bundle.composite, bundle.eligible, bundle.panels, ds, cfg2)
     assert r2.equity.iloc[-1] >= r1.equity.iloc[-1] - 1e-6
+
+
+def test_st_daily_is_point_in_time():
+    from ashare_quant.factors.registry import compute_eligible
+
+    cfg = _cfg()
+    ds = make_synthetic_dataset(cfg)
+    bundle = compute_factors(cfg, ds, keep_panels=True)
+    elig = bundle.eligible
+    code = elig.columns[int(elig.any().values.argmax())]
+    dates = elig.index
+    st = pd.DataFrame(False, index=dates, columns=elig.columns)
+    cutoff = dates[len(dates) // 2]
+    st.loc[dates >= cutoff, code] = True
+    ds.st_daily = st
+    el = compute_eligible(ds, bundle.panels, cfg)
+    assert el.loc[dates < cutoff, code].any(), "ST 生效前该股票应可交易"
+    assert not el.loc[dates >= cutoff, code].any(), "ST 生效后该股票应被剔除"

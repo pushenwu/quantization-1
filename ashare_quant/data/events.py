@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -36,18 +37,26 @@ def _col(df: pd.DataFrame, *cands: str) -> str | None:
     return None
 
 
-def _quarter_ends(start: str, end: str) -> list[str]:
-    dates = pd.date_range(start=start, end=end, freq="QE")
+def _quarter_ends(start: str, end: str, lookback_days: int = 450) -> list[str]:
+    """报告期列表：公告可能落在 [start, end] 区间内的所有报告期（含上一年度的报告期）。
+
+    财报预告/快报/分红预案的公告日期通常晚于报告期 1~12 个月，因此从 start 往前多取约 15 个月。
+    """
+    s = pd.Timestamp(start) - pd.Timedelta(days=lookback_days)
+    dates = pd.date_range(start=s, end=pd.Timestamp(end), freq="QE")
     return [d.strftime("%Y%m%d") for d in dates]
 
 
 def _quarters(start: str, end: str) -> list[tuple[str, str]]:
-    """把区间切成季度窗口（用于按日查询的接口）。"""
-    idx = pd.date_range(start=pd.Timestamp(start), end=pd.Timestamp(end), freq="QS")
+    """把区间切成季度窗口（第一个窗口从 start 精确开始，不跳过初始不完整季度）。"""
+    start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
     out = []
-    for i, s in enumerate(idx):
-        e = (idx[i + 1] - pd.Timedelta(days=1)) if i + 1 < len(idx) else pd.Timestamp(end)
-        out.append((s.strftime("%Y%m%d"), min(e, pd.Timestamp(end)).strftime("%Y%m%d")))
+    cur = start_ts
+    while cur <= end_ts:
+        q_end = cur + pd.offsets.QuarterEnd(0)
+        nxt = min(q_end, end_ts)
+        out.append((cur.strftime("%Y%m%d"), nxt.strftime("%Y%m%d")))
+        cur = nxt + pd.Timedelta(days=1)
     return out
 
 
@@ -77,11 +86,15 @@ def _norm_earnings_forecast(raw: pd.DataFrame, src: str = "akshare.stock_yjyg_em
     )
     if not (code_c and type_c and date_c):
         return _empty()
-    df = raw[[code_c, type_c, mag_c, date_c]].copy() if mag_c else raw[[code_c, type_c, date_c]].copy()
-    if not mag_c:
-        df["业绩变动幅度"] = float("nan")
-        mag_c = "业绩变动幅度"
-    df.columns = ["code", "sub_type", "magnitude", "date"]
+    if mag_c:
+        df = raw[[code_c, type_c, mag_c, date_c]].rename(
+            columns={code_c: "code", type_c: "sub_type", mag_c: "magnitude", date_c: "date"}
+        ).copy()
+    else:
+        df = raw[[code_c, type_c, date_c]].rename(
+            columns={code_c: "code", type_c: "sub_type", date_c: "date"}
+        ).copy()
+        df["magnitude"] = float("nan")
     df["code"] = df["code"].map(normalize_code)
     df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.strftime("%Y-%m-%d")
     df["magnitude"] = pd.to_numeric(df["magnitude"], errors="coerce")
@@ -256,9 +269,19 @@ class EventFetcher:
 
     def _cached(self, name: str, builder) -> pd.DataFrame:
         path = self.dir / f"{name}.parquet"
-        cached = _read_table(path)
-        if cached is not None and len(cached):
-            return cached
+        meta_path = path.with_suffix(".meta.json")
+        covered = False
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                covered = meta.get("start", "9999") <= self.start and meta.get("end", "0000") >= self.end
+            except Exception:  # noqa: BLE001
+                covered = False
+        if covered:
+            cached = _read_table(path)
+            if cached is not None and len(cached):
+                cached["date"] = cached["date"].astype(str)
+                return cached[(cached["date"] >= self.start) & (cached["date"] <= self.end)]
         logger.info("拉取事件数据: %s", name)
         try:
             df = builder()
@@ -270,6 +293,8 @@ class EventFetcher:
             return _empty()
         df = df[(df["date"] >= self.start) & (df["date"] <= self.end)]
         _write_table(df, path)
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(json.dumps({"start": self.start, "end": self.end}, ensure_ascii=False), encoding="utf-8")
         return df
 
     def fetch_all(self, force: bool = False, include_management_change: bool = False) -> pd.DataFrame:
@@ -286,7 +311,10 @@ class EventFetcher:
         frames.append(self._cached("dividend", self._dividend))
         if include_management_change:
             frames.append(self._cached("management_change", self._management_change))
-        all_df = pd.concat([f for f in frames if f is not None and len(f)], ignore_index=True)
+        non_empty = [f for f in frames if f is not None and len(f)]
+        if not non_empty:
+            return _empty()
+        all_df = pd.concat(non_empty, ignore_index=True)
         if not len(all_df):
             return _empty()
         all_df["strength"] = all_df["strength"].astype(float).clip(0, 1)

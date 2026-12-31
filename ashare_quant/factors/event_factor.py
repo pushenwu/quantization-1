@@ -67,10 +67,10 @@ def compute_event_factors(
     # 事件在交易日历中的起始位置：公告日当天或之后第一个交易日
     ev["pos"] = dates.searchsorted(ev["date"].values, side="left")
     ev = ev[(ev["pos"] < n_days)]
+    # 严格按配置半衰期衰减：贡献 = 0.5^(k / half_life)，截断在 10 个半衰期后（已 <0.1%）
     horizon = int(min(n_days, max(5, round(half_life_days * 10))))
-    decay = (0.5 ** (1.0 / max(half_life_days, 1e-6)))
+    decay = 0.5 ** (1.0 / max(half_life_days, 1e-6))
     ramp = np.power(decay, np.arange(horizon, dtype=np.float32))
-    ramp = ramp * 0.2 + 0.8  # 不因衰减过快截断
 
     val = ev["direction"].astype(float).values * ev["strength"].astype(float).clip(0, 1).values
     cats = ev["category"].astype(str).values

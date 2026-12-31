@@ -66,10 +66,13 @@ def compute_volatility_factors(panels: dict[str, pd.DataFrame]) -> dict[str, pd.
     out["skew_20"] = ret.rolling(20, min_periods=12).skew().astype("float32")
     out["kurt_20"] = ret.rolling(20, min_periods=12).kurt().astype("float32")
 
-    # 最大回撤（60 日窗口内，close 相对窗口内滚动高点的最低值）
-    roll_max = close_ff.rolling(60, min_periods=30).max()
-    dd = close_ff / roll_max - 1.0
-    out["max_drawdown_60"] = dd.rolling(60, min_periods=30).min().astype("float32")
+    # 60 日最大回撤：每个窗口内部计算峰谷回撤，峰只用该窗口内的价格
+    dd_min = None
+    for lag in range(60):
+        peak = close_ff.rolling(60 - lag, min_periods=1).max().shift(lag)
+        dd = close_ff.shift(lag) / peak.replace(0, np.nan) - 1.0
+        dd_min = dd if dd_min is None else dd_min.where(dd_min <= dd, dd)
+    out["max_drawdown_60"] = dd_min.where(close_ff.rolling(60, min_periods=30).count() >= 30).astype("float32")
 
     out["amplitude_20"] = panels["amplitude"].rolling(20, min_periods=10).mean().astype("float32")
 

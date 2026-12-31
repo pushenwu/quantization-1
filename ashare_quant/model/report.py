@@ -129,6 +129,26 @@ def render_ic_markdown(ic_rows: list[dict[str, Any]], quintile_rows: list[dict[s
     return "\n".join(lines)
 
 
+def _adjust_label(adjust: str) -> str:
+    return {"qfq": "前复权", "hfq": "后复权", "none": "不复权", "": "不复权"}.get(str(adjust), str(adjust))
+
+
+def _universe_desc(cfg: dict[str, Any], mean_size: Any = None) -> str:
+    u = cfg["data"].get("universe", {})
+    parts = ["沪深 A 股"]
+    if u.get("exclude_bj", True):
+        parts.append("剔除北交所")
+    if u.get("exclude_st", True):
+        parts.append("剔除 ST/*ST 快照名单")
+    parts.append(f"上市不足 {int(u.get('min_list_days', 60))} 日剔除")
+    parts.append(f"20 日均成交额 < {float(u.get('min_avg_amount', 0.0)) / 1e4:.0f} 万剔除")
+    parts.append(f"价格 < {float(u.get('min_price', 0.0)):.1f} 元剔除")
+    desc = "（" + "、".join(parts[1:]) + "）"
+    if mean_size is not None:
+        desc += f"；日均可选股票数 {mean_size:.0f}"
+    return parts[0] + desc
+
+
 def render_report_markdown(
     bt_result,
     ic_rows: list[dict[str, Any]],
@@ -140,6 +160,7 @@ def render_report_markdown(
     breadth_snapshot: dict[str, Any] | None = None,
     holdings_names: dict[str, str] | None = None,
     data_sources_md: str | None = None,
+    robustness: list[dict[str, Any]] | None = None,
 ) -> str:
     p = bt_result.params
     m = bt_result.metrics
@@ -153,6 +174,7 @@ def render_report_markdown(
     bm = bt_result.benchmark_metrics
     hs300 = bm.get(cfg["data"].get("benchmark", "sh000300"), {})
     zz500 = bm.get(cfg["data"].get("benchmark2", "sh000905"), {})
+    zz1000 = bm.get("sh000852", {})
     lines.append(
         f"- 策略在 **{p['start_date']} ~ {p['end_date']}**（{p['n_days']} 个交易日，预热期 {p['warmup_start']} ~ {p['warmup_end']}）"
         f"实现年化收益 **{pct(m.get('annualized_return'))}**，最大回撤 **{pct(m.get('max_drawdown'))}**，"
@@ -168,8 +190,21 @@ def render_report_markdown(
             f"- 相对中证500：超额年化 **{pct(zz500.get('excess_annualized_return'))}**，"
             f"信息比率 **{num(zz500.get('information_ratio'))}**；中证500 年化 {pct(zz500.get('annualized_return'))}。"
         )
-    lines.append("- 本报告由线上公开数据（akshare，主源东财/新浪，同花顺板块指数，baostock 行业分类）生成；"
-                 "所有数值均来自实际运行结果。")
+    if zz1000:
+        lines.append(
+            f"- 相对中证1000：超额年化 **{pct(zz1000.get('excess_annualized_return'))}**，"
+            f"信息比率 **{num(zz1000.get('information_ratio'))}**；中证1000 年化 {pct(zz1000.get('annualized_return'))}。"
+        )
+    lines.append("- 基准说明：沪深300/中证500/中证1000 均为**价格指数**（不含成分股分红），而策略收益基于前复权价（近似含分红再投资），"
+                 "因此相对价格指数的超额收益被高估约 1.5~2.5%/年（沪深300 股息率约 2%，中证500 约 1.5~2%），解读超额时需扣除该量级。")
+    src = str(dataset_meta.get("source", "unknown"))
+    if src == "synthetic":
+        src_desc = "离线合成数据（synthetic，仅用于流程验证，不代表真实市场）"
+    elif src == "akshare":
+        src_desc = "线上公开数据（akshare；行情主源东财/新浪自动降级，同花顺板块指数，baostock 行业分类）"
+    else:
+        src_desc = f"数据源 {src}"
+    lines.append(f"- 本报告基于{src_desc}生成；所有数值均来自实际运行结果。")
     lines.append("")
 
     lines.append("## 2. 回测设置与口径")
@@ -177,9 +212,9 @@ def render_report_markdown(
     setup_rows = [
         ["回测区间", f"{p['start_date']} ~ {p['end_date']}"],
         ["预热期（不计入净值）", f"{p['warmup_start']} ~ {p['warmup_end']}"],
-        ["股票池", f"沪深 A 股（剔除北交所、ST/*ST 快照名单、上市不足 60 日、20 日均成交额 < 2000 万、价格 < 1 元）；日均可选股票数 {p['universe_size_mean']:.0f}"],
+        ["股票池", _universe_desc(cfg, p.get("universe_size_mean"))],
         ["样本数量", f"全市场 {dataset_meta.get('n_stocks_fetched', '—')} 只股票，{dataset_meta.get('n_bars', '—')} 条日线记录"],
-        ["复权口径", f"{p['price_adjust']}（前复权）；回测信号与成交价统一使用前复权价，收益率为复权收益率"],
+        ["复权口径", f"{p['price_adjust']}（{_adjust_label(p['price_adjust'])}）；回测信号与成交价统一使用该复权口径价格"],
         ["调仓方式", f"每 {p['rebalance_days']} 个交易日调仓，等权持有综合打分 Top {p['top_n']}"],
         ["执行时点", "T 日收盘后计算因子与信号，T+1 开盘成交（涨跌停/停牌限制见下）"],
         ["交易约束", "涨停开盘不买入；跌停开盘不卖出；停牌不可交易；整手 100 股"],
@@ -192,7 +227,7 @@ def render_report_markdown(
 
     lines.append("## 3. 绩效指标")
     lines.append("")
-    perf_headers = ["指标", "策略", "沪深300", "中证500"]
+    perf_headers = ["指标", "策略", "沪深300", "中证500", "中证1000"]
     keys = [
         ("累计收益", "total_return", pct),
         ("年化收益", "annualized_return", pct),
@@ -204,16 +239,21 @@ def render_report_markdown(
     ]
     prow = []
     for label, k, f in keys:
-        prow.append([label, f(m.get(k)), f(hs300.get(k)), f(zz500.get(k))])
+        prow.append([label, f(m.get(k)), f(hs300.get(k)), f(zz500.get(k)), f(zz1000.get(k))])
     if hs300:
-        prow.append(["超额年化(vs 沪深300)", pct(hs300.get("excess_annualized_return")), "—", "—"])
-        prow.append(["信息比率(vs 沪深300)", num(hs300.get("information_ratio")), "—", "—"])
+        prow.append(["超额年化(vs 沪深300)", pct(hs300.get("excess_annualized_return")), "—", "—", "—"])
+        prow.append(["信息比率(vs 沪深300)", num(hs300.get("information_ratio")), "—", "—", "—"])
     if zz500:
-        prow.append(["超额年化(vs 中证500)", pct(zz500.get("excess_annualized_return")), "—", "—"])
-        prow.append(["信息比率(vs 中证500)", num(zz500.get("information_ratio")), "—", "—"])
-    prow.append(["交易胜率（逐笔已实现）", pct(m.get("trade_win_rate")), "—", "—"])
-    prow.append(["成交笔数", str(m.get("n_trades", 0)), "—", "—"])
+        prow.append(["超额年化(vs 中证500)", pct(zz500.get("excess_annualized_return")), "—", "—", "—"])
+        prow.append(["信息比率(vs 中证500)", num(zz500.get("information_ratio")), "—", "—", "—"])
+    if zz1000:
+        prow.append(["超额年化(vs 中证1000)", pct(zz1000.get("excess_annualized_return")), "—", "—", "—"])
+        prow.append(["信息比率(vs 中证1000)", num(zz1000.get("information_ratio")), "—", "—", "—"])
+    prow.append(["交易胜率（逐笔已实现）", pct(m.get("trade_win_rate")), "—", "—", "—"])
+    prow.append(["成交笔数", str(m.get("n_trades", 0)), "—", "—", "—"])
     lines.append(md_table(perf_headers, prow))
+    lines.append("")
+    lines.append("基准为价格指数（不含股息）；策略为前复权收益（近似含分红再投资），超额被高估约 1.5~2.5%/年。")
     lines.append("")
 
     lines.append("## 4. 年度收益")
@@ -258,6 +298,22 @@ def render_report_markdown(
         )
         lines.append("")
 
+    if robustness:
+        lines.append("### 前后半段稳健性检查（样本内方向选择披露）")
+        lines.append("")
+        r_rows = []
+        for r in robustness:
+            r_rows.append([
+                r["name"], num(r.get("ic_first"), 4), num(r.get("icir_first"), 2),
+                num(r.get("ic_second"), 4), num(r.get("icir_second"), 2),
+                "一致" if r.get("sign_consistent") else "不一致",
+            ])
+        lines.append(md_table(["因子/综合", "前半段 RankIC", "前半段 ICIR", "后半段 RankIC", "后半段 ICIR", "方向一致"], r_rows))
+        lines.append("")
+        lines.append("说明：因子方向（涨速/行业动量取反转、波动率取低波动、事件取正向）是在观察过本样本初版动量方向大幅亏损后翻定的，"
+                     "属于**样本内方向选择**，不是事先冻结的先验；上表仅检验前后半段方向是否一致，不能替代真正样本外验证。")
+        lines.append("")
+
     lines.append("## 7. 最新 Top-{} 候选股清单（信号日 {} 收盘）".format(p["top_n"], p["latest_signal_date"]))
     lines.append("")
     tl = bt_result.top_latest.copy()
@@ -295,7 +351,7 @@ def render_report_markdown(
     lines.append("- 信号与成交：T 日收盘后计算信号，T+1 开盘成交；T+1 涨跌停或停牌则无法成交（涨停不买、跌停不卖、停牌不动）。")
     lines.append("- 股票池过滤：停牌用当日是否有 bar 判断；上市天数用截至 T 日的 bar 计数；成交额用至 T 日的 20 日均值；随机抽查无未来函数（见 tests/test_no_lookahead.py）。")
     lines.append("- 标准化与中性化：逐日横截面 MAD 去极值 + z-score + 行业哑变量与 log(20日均成交额) 回归取残差，不跨日期。")
-    lines.append("- 已知局限（需审查关注）：(1) 股票→行业映射与 ST 黑名单为最新快照口径，非历史逐日成分（东财/同花顺历史成分接口在本机不可得）；"
+    lines.append("- 已知局限（需审查关注）：(1) 股票池已改为 point-in-time（含样本期退市股，ST 按 baostock 每日 isST 判断），但股票→行业映射仍为最新快照口径，非历史逐日成分；"
                  "(2) 行业分类来自 baostock 证监会行业（一次调用全市场）而非概念成分；(3) 涨速用日频开高低收近似（未接入分钟线）；"
                  "(4) 公告日为 T 的事件计入 T 日收盘信号并在 T+1 开盘成交：即使公告在 T 日盘后发布，到 T+1 开盘时也已公开，无前视。")
     lines.append("")

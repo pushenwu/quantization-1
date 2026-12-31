@@ -33,12 +33,11 @@ class FactorBundle:
 
 
 def _static_exclusions(dataset: Dataset, cfg: dict[str, Any], codes: list[str]) -> set:
+    """静态剔除（北交所）。ST 状态改为按日 point-in-time 判断，见 compute_eligible。"""
     ex = set()
     u = cfg["data"].get("universe", {})
     if u.get("exclude_bj", True):
         ex |= {c for c in codes if c.startswith(("4", "8")) or c.startswith("92")}
-    if u.get("exclude_st", True):
-        ex |= {c for c in codes if c in dataset.st_codes}
     return ex
 
 
@@ -59,6 +58,11 @@ def compute_eligible(dataset: Dataset, panels: dict[str, pd.DataFrame], cfg: dic
         & (amt20 >= float(u.get("min_avg_amount", 0.0)))
         & (close >= float(u.get("min_price", 0.0)))
     )
+    # ST 状态按日判断（PIT）：当日被实施风险警示的股票不可买入；未收录历史状态的股票按非 ST 处理
+    st_daily = getattr(dataset, "st_daily", None)
+    if u.get("exclude_st", True) and st_daily is not None and len(st_daily):
+        stm = st_daily.reindex(index=close.index, columns=close.columns).fillna(False).astype(bool)
+        ok = ok & (~stm)
     keep = [c for c in codes if c not in excl]
     return ok[keep]
 
@@ -127,22 +131,25 @@ def compute_factors(
     if comp_num is None or comp_den is None or coverage_num is None:
         raise ValueError("没有可用的加权因子")
     coverage = coverage_num / max(comp_den, 1e-9)
-    composite = (comp_num / max(comp_den, 1e-9)).where(coverage >= 0.6)
+    # 逐股归一化：除以该股票实际可用的权重之和（与文档“缺失因子从分母扣除”一致）
+    composite = (comp_num / coverage_num.replace(0, np.nan)).where(coverage >= 0.6)
     composite = composite.astype("float32")
 
     families: dict[str, pd.DataFrame] = {}
     for fam, members in cfg["factors"].get("families", {}).items():
         num = None
-        den = 0.0
+        den = None
         for f in members:
             if f not in z_factors:
                 continue
             w = float(weights.get(f, 1.0))
-            z = z_factors[f].reindex(index=dates, columns=codes).fillna(0.0)
-            num = z * w if num is None else num + z * w
-            den += abs(w)
-        if num is not None and den > 0:
-            families[fam] = (num / den).astype("float32")
+            z = z_factors[f].reindex(index=dates, columns=codes)
+            valid_w = z.notna().astype("float32") * abs(w)
+            contrib = z.fillna(0.0) * w
+            num = contrib if num is None else num + contrib
+            den = valid_w if den is None else den + valid_w
+        if num is not None and den is not None:
+            families[fam] = (num / den.replace(0, np.nan)).astype("float32")
 
     bundle = FactorBundle(
         factors=z_factors,

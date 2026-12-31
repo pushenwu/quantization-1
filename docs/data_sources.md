@@ -17,6 +17,8 @@
 | `akshare.stock_lhb_detail_em` | 龙虎榜 | 可用（约 2.4s/季度） | 事件因子，按上榜日入库 |
 | `akshare.stock_restricted_release_detail_em` | 限售解禁 | 可用（按年拉取） | 事件因子（负向），按解禁日期入库 |
 | `akshare.stock_hold_management_detail_em` | 高管增减持 | 全量拉取耗时过长，默认关闭（`data.include_management_change`） | 可选，归一化代码已保留 |
+| `baostock.query_stock_basic` | 全市场证券基础信息（含 1228 只已退市证券的 `outDate`） | 可用（约 17–30s） | PIT 股票池母版（含区间内退市股） |
+| `baostock.query_history_k_data_plus`（仅 `date,isST,tradestatus`） | 每日 ST 状态 | 可用（约 0.1s/只，按代码缓存断点续传） | PIT ST 判断与涨跌停阈值 |
 | `baostock.query_stock_industry` | 股票 → 证监会行业分类（5567 只，一次调用） | 可用（约 24s） | 行业映射主源（当前快照口径） |
 | `baostock.query_history_k_data_plus` | 日线 + `isST`/`tradestatus` 字段 | 可用，但约 0.9s/只（全市场约 80 分钟），不作批量主源 | 行情兜底 / 可选的 ST 日度数据源 |
 | `akshare.stock_zh_a_spot_em`、`stock_board_industry_name_em`、`stock_board_industry_cons_em`、`stock_board_concept_name_em`、`stock_zh_a_st_em`、`index_zh_a_hist` | 东财 push2 实时列表 / 板块成分 / ST 名单 / 指数 | 探测时均失败（SSL/Proxy 错误、连接被重置；东财 push2 域名限流） | 不用作主源；行业成分改用 baostock 分类，指数改用新浪，ST 用股票名称快照 |

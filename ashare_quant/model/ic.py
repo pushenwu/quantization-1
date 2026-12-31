@@ -16,10 +16,9 @@ def forward_returns(close: pd.DataFrame, horizon: int = 5) -> pd.DataFrame:
 
 
 def _rank_corr_rows(x: pd.DataFrame, y: pd.DataFrame) -> pd.Series:
-    xr = x.rank(axis=1, pct=False)
-    yr = y.rank(axis=1, pct=False)
-    xr = xr.where(x.notna() & y.notna())
-    yr = yr.where(x.notna() & y.notna())
+    common = x.notna() & y.notna()
+    xr = x.where(common).rank(axis=1, pct=False)
+    yr = y.where(common).rank(axis=1, pct=False)
     mx = xr.mean(axis=1)
     my = yr.mean(axis=1)
     dx = xr.sub(mx, axis=0)

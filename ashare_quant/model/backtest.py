@@ -95,7 +95,13 @@ def run_backtest(
     prev_close = np.vstack([np.full((1, close.shape[1]), np.nan), close[:-1]])
     comp = composite.reindex(index=dates, columns=codes).astype("float64").values
     elig = eligible.reindex(index=dates, columns=codes).fillna(False).astype(bool).values
-    lim = limit_thresholds(codes, getattr(dataset, "st_codes", set())).values
+    base_lim = limit_thresholds(codes).values
+    lim = np.tile(base_lim, (len(dates), 1))
+    st_daily = getattr(dataset, "st_daily", None)
+    if st_daily is not None and len(st_daily):
+        # 涨跌停阈值按当日 ST 状态取 5%（ST 当日）或板块默认值（10%/20%/30%）
+        stm = st_daily.reindex(index=dates, columns=codes).fillna(False).astype(bool).values
+        lim[stm] = 5.0
 
     bt_start = pd.Timestamp(bt["start_date"])
     bt_end = pd.Timestamp(bt["end_date"])
@@ -136,27 +142,43 @@ def run_backtest(
     realized_pnls: list[float] = []
     turnover_sum = 0.0
 
-    for i in range(i_warmup_end, i_end + 1):
-        # 更新最新可用价格（停牌沿用上一交易日收盘）
-        latest = np.where(np.isfinite(close[i]), close[i], last_price)
-        last_price = latest
+    def _can_sell(i: int, j: int) -> bool:
+        px, pc = open_[i, j], prev_close[i, j]
+        if not np.isfinite(px) or not np.isfinite(pc) or volume[i, j] <= 0:
+            return False
+        return (px / pc - 1.0) > -(lim[i, j] / 100.0 - buffer)
 
+    def _can_buy(i: int, j: int) -> bool:
+        px, pc = open_[i, j], prev_close[i, j]
+        if not np.isfinite(px) or not np.isfinite(pc) or volume[i, j] <= 0:
+            return False
+        return (px / pc - 1.0) < (lim[i, j] / 100.0 - buffer)
+
+    def _open_val(i: int, j: int) -> float:
+        """开盘时点估值：优先用当日开盘价，停牌沿用上一交易日收盘（不含当日收盘）。"""
+        px = open_[i, j]
+        return float(px) if np.isfinite(px) else float(last_price[j])
+
+    def _record_trade(day_str: str, c: str, side: str, price: float, qty: float, fee: float, reason: str) -> None:
+        gross = qty * price
+        trades.append({"date": day_str, "code": c, "side": side, "price": round(price, 3),
+                       "shares": qty, "amount": round(gross, 2), "fee": round(fee, 2), "reason": reason})
+
+    for i in range(i_warmup_end, i_end + 1):
         if i in signal_days:
             targets = signal_days[i]
             tset = set(targets)
-            # 1) 卖出不在目标中的持仓
+            n_target = len(targets)
+            day_str = dates[i].strftime("%Y-%m-%d")
+
+            # 1) 卖出不在目标中的全部持仓（开盘价，跌停/停牌不可卖）
             for c in list(shares.keys()):
                 if c in tset:
                     continue
                 j = code_pos[c]
-                px = open_[i, j]
-                pc = prev_close[i, j]
-                if not np.isfinite(px) or not np.isfinite(pc) or volume[i, j] <= 0:
-                    continue  # 停牌，无法卖出
-                open_pct = px / pc - 1.0
-                if open_pct <= -(lim[j] / 100.0 - buffer):
-                    continue  # 跌停开盘，卖不出去
-                sell_px = px * (1.0 - slippage)
+                if not _can_sell(i, j):
+                    continue
+                sell_px = float(open_[i, j]) * (1.0 - slippage)
                 qty = shares.pop(c)
                 gross = qty * sell_px
                 fee = max(gross * commission, 5.0) + gross * stamp
@@ -164,28 +186,49 @@ def run_backtest(
                 basis = cost_basis.pop(c, sell_px)
                 realized_pnls.append((sell_px - basis) * qty - fee)
                 turnover_sum += gross
-                trades.append({"date": dates[i].strftime("%Y-%m-%d"), "code": c, "side": "SELL",
-                               "price": round(sell_px, 3), "shares": qty, "amount": round(gross, 2),
-                               "fee": round(fee, 2), "reason": "rebalance"})
+                _record_trade(day_str, c, "SELL", sell_px, qty, fee, "rebalance")
 
-            # 2) 计算可投资金并等权买入目标
-            est_equity = cash + sum(shares.get(c, 0) * latest[code_pos[c]] for c in shares)
-            n_target = len(targets)
+            # 2) 对仍保留在目标中的超配持仓做减仓，使权重回到等权
+            est_equity = cash + sum(shares[c] * _open_val(i, code_pos[c]) for c in shares)
+            per_name = est_equity / n_target if n_target else 0.0
+            for c in targets:
+                if c not in shares or per_name <= 0:
+                    continue
+                j = code_pos[c]
+                if not _can_sell(i, j):
+                    continue
+                cur_val = shares[c] * float(open_[i, j])
+                if cur_val <= per_name * 1.02:
+                    continue
+                sell_px = float(open_[i, j]) * (1.0 - slippage)
+                qty = int(np.floor((cur_val - per_name) / sell_px / 100.0)) * 100
+                qty = min(qty, shares[c])
+                if qty <= 0:
+                    continue
+                gross = qty * sell_px
+                fee = max(gross * commission, 5.0) + gross * stamp
+                cash += gross - fee
+                basis = cost_basis.get(c, sell_px)
+                realized_pnls.append((sell_px - basis) * qty - fee)
+                shares[c] -= qty
+                if shares[c] <= 0:
+                    shares.pop(c)
+                    cost_basis.pop(c, None)
+                turnover_sum += gross
+                _record_trade(day_str, c, "SELL", sell_px, qty, fee, "rebalance_trim")
+
+            # 3) 用开盘价重估净值，等权买入低配目标
+            est_equity = cash + sum(shares[c] * _open_val(i, code_pos[c]) for c in shares)
             per_name = est_equity / n_target if n_target else 0.0
             for c in targets:
                 j = code_pos[c]
-                px = open_[i, j]
-                pc = prev_close[i, j]
-                if not np.isfinite(px) or not np.isfinite(pc) or volume[i, j] <= 0:
+                if not _can_buy(i, j):
                     continue
-                open_pct = px / pc - 1.0
-                if open_pct >= (lim[j] / 100.0 - buffer):
-                    continue  # 涨停开盘，买不进去
-                cur_val = shares.get(c, 0.0) * px
+                cur_val = shares.get(c, 0.0) * float(open_[i, j])
                 delta = per_name - cur_val
                 if delta <= 0:
                     continue
-                buy_px = px * (1.0 + slippage)
+                buy_px = float(open_[i, j]) * (1.0 + slippage)
                 budget = min(delta, cash)
                 qty = int(np.floor(budget / (buy_px * (1.0 + commission)) / 100.0)) * 100
                 if qty <= 0:
@@ -198,13 +241,14 @@ def run_backtest(
                 old_qty = shares.get(c, 0.0)
                 old_basis = cost_basis.get(c, 0.0)
                 shares[c] = old_qty + qty
-                cost_basis[c] = (old_basis * old_qty + gross) / shares[c]
+                # 成本价包含买入佣金，逐笔胜负按净盈亏统计
+                cost_basis[c] = (old_basis * old_qty + gross + fee) / shares[c]
                 turnover_sum += gross
-                trades.append({"date": dates[i].strftime("%Y-%m-%d"), "code": c, "side": "BUY",
-                               "price": round(buy_px, 3), "shares": qty, "amount": round(gross, 2),
-                               "fee": round(fee, 2), "reason": "rebalance"})
+                _record_trade(day_str, c, "BUY", buy_px, qty, fee, "rebalance")
 
-        equity_curve[i] = cash + sum(shares.get(c, 0) * latest[code_pos[c]] for c in shares)
+        # 收盘盯市（停牌沿用上一交易日收盘）
+        last_price = np.where(np.isfinite(close[i]), close[i], last_price)
+        equity_curve[i] = cash + sum(shares.get(c, 0) * last_price[code_pos[c]] for c in shares)
 
     bt_idx = dates[i_warmup_end:i_end + 1]
     equity = pd.Series(equity_curve[i_warmup_end:i_end + 1], index=bt_idx, name="equity")
