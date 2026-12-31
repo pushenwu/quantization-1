@@ -17,19 +17,21 @@ import numpy as np
 import pandas as pd
 
 from ashare_quant.model.composite import top_candidates
+from ashare_quant.utils import normalize_code
 
 
 def limit_thresholds(codes: pd.Index, st_codes: set | None = None) -> pd.Series:
+    """板块涨跌停阈值：主板 10%（ST 5%）、创业板/科创板 20%（ST 仍为 20%）、北交所 30%。"""
     out = []
     st_codes = st_codes or set()
     for c in codes:
         c = str(c)
-        if c in st_codes:
-            out.append(5.0)
-        elif c.startswith(("300", "301", "688", "689")):
+        if c.startswith(("300", "301", "688", "689")):
             out.append(20.0)
         elif c.startswith(("4", "8")) or c.startswith("92"):
             out.append(30.0)
+        elif c in st_codes:
+            out.append(5.0)
         else:
             out.append(10.0)
     return pd.Series(out, index=codes, dtype="float64")
@@ -99,9 +101,9 @@ def run_backtest(
     lim = np.tile(base_lim, (len(dates), 1))
     st_daily = getattr(dataset, "st_daily", None)
     if st_daily is not None and len(st_daily):
-        # 涨跌停阈值按当日 ST 状态取 5%（ST 当日）或板块默认值（10%/20%/30%）
+        # 涨跌停阈值按当日 ST 状态：仅主板 ST 取 5%；创业板/科创板 ST 仍为 20%，北交所 30%
         stm = st_daily.reindex(index=dates, columns=codes).fillna(False).astype(bool).values
-        lim[stm] = 5.0
+        lim[stm & (lim == 10.0)] = 5.0
 
     bt_start = pd.Timestamp(bt["start_date"])
     bt_end = pd.Timestamp(bt["end_date"])
@@ -133,6 +135,15 @@ def run_backtest(
         day += rebal
 
     code_pos = {c: i for i, c in enumerate(codes)}
+    # 退市结算日：stock_basic.outDate（首个 >= outDate 的交易日），未退市记为 n_days+1
+    delist_idx = np.full(len(codes), len(dates) + 1, dtype=int)
+    basic = getattr(dataset, "stock_basic", None)
+    if basic is not None and len(basic):
+        out_map = dict(zip(basic["code"].map(normalize_code), basic["outDate"].astype(str)))
+        for j, c in enumerate(codes):
+            od = out_map.get(str(c), "")
+            if od and od not in ("", "nan", "None"):
+                delist_idx[j] = int(np.searchsorted(dates.values, np.datetime64(od), side="left"))
     cash = capital
     shares: dict[str, float] = {}
     cost_basis: dict[str, float] = {}
@@ -248,6 +259,22 @@ def run_backtest(
 
         # 收盘盯市（停牌沿用上一交易日收盘）
         last_price = np.where(np.isfinite(close[i]), close[i], last_price)
+
+        # 退市结算：持仓股到达退市日时按最后可得价格强制了结（扣卖出费用），不再无限期挂账
+        for c in list(shares.keys()):
+            j = code_pos[c]
+            if delist_idx[j] <= i:
+                px = float(last_price[j]) if np.isfinite(last_price[j]) else 0.0
+                qty = shares.pop(c)
+                sell_px = px * (1.0 - slippage) if px > 0 else 0.0
+                gross = qty * sell_px
+                fee = (max(gross * commission, 5.0) + gross * stamp) if gross > 0 else 0.0
+                cash += max(gross - fee, 0.0)
+                basis = cost_basis.pop(c, sell_px)
+                realized_pnls.append((sell_px - basis) * qty - fee)
+                _record_trade(dates[i].strftime("%Y-%m-%d"), c, "SELL", sell_px, qty, fee, "delist_settlement")
+                turnover_sum += gross
+
         equity_curve[i] = cash + sum(shares.get(c, 0) * last_price[code_pos[c]] for c in shares)
 
     bt_idx = dates[i_warmup_end:i_end + 1]

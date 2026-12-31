@@ -236,8 +236,8 @@ class AkshareSource:
             if cached is not None and len(cached):
                 cached["date"] = cached["date"].astype(str)
                 lo, hi = cached["date"].min(), cached["date"].max()
-                # 缓存必须覆盖所请求区间（尾部允许 5 个自然日的非交易日容差），否则重新拉取并合并
-                end_ok = hi >= (pd.Timestamp(end) - pd.Timedelta(days=5)).strftime("%Y-%m-%d")
+                # 缓存必须严格覆盖所请求区间（end 应为交易日），否则重新拉取并合并
+                end_ok = hi >= end
                 start_ok = lo <= start
                 if start_ok and end_ok:
                     m = cached[(cached["date"] >= start) & (cached["date"] <= end)]
@@ -289,9 +289,15 @@ class AkshareSource:
         frames: list[pd.DataFrame] = []
         failures: list[dict] = []
 
+        adj_dir = self.cache_dir / "bars" / ({"qfq": "qfq", "hfq": "hfq", "none": "", "": ""}.get(adjust, adjust) or "raw")
+
         def _one(code: str):
             try:
                 df = self.daily_bar(code, start, end, adjust=adjust, refresh=force)
+                if df is None or not len(df):
+                    # 无行情（未上市/长期停牌等）写空标记，避免每次重试
+                    (adj_dir / f"{normalize_code(code)}.empty").parent.mkdir(parents=True, exist_ok=True)
+                    (adj_dir / f"{normalize_code(code)}.empty").write_text("", encoding="utf-8")
                 return code, df, None
             except Exception as exc:  # noqa: BLE001
                 return code, None, f"{type(exc).__name__}: {exc}"
@@ -311,7 +317,8 @@ class AkshareSource:
             for c in codes:
                 adj = {"qfq": "qfq", "hfq": "hfq", "none": "", "": ""}.get(adjust, adjust)
                 p = self.cache_dir / "bars" / (adj or "raw") / f"{normalize_code(c)}.parquet"
-                if _read_table(p) is None:
+                empty_marker = p.with_suffix(".empty")
+                if _read_table(p) is None and not empty_marker.exists():
                     missing.append(c)
                 else:
                     try:
@@ -349,7 +356,7 @@ class AkshareSource:
             lo, hi = cached["date"].min(), cached["date"].max()
             if start and lo > start:
                 need_fetch = True
-            if end and hi < (pd.Timestamp(end) - pd.Timedelta(days=5)).strftime("%Y-%m-%d"):
+            if end and hi < end:
                 need_fetch = True
         if not need_fetch:
             m = cached

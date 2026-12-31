@@ -255,6 +255,7 @@ def _run_full(cfg, out: Path, top_n: int | None = None):
         "breadth_snapshot": breadth_snap,
         "quintile_composite": q_comp[0] if q_comp else None,
         "robustness": robustness,
+        "config": cfg,
     }
     (out / "run_summary.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
 
@@ -321,8 +322,13 @@ def _rebuild_report_from_artifacts(cfg, out: Path) -> None:
     ds_doc = Path("docs/data_sources.md")
     if ds_doc.exists():
         ds_md = ds_doc.read_text(encoding="utf-8")
+    saved_cfg = payload.get("config") or cfg
+    qc = payload.get("quintile_composite")
+    if isinstance(qc, dict) and isinstance(qc.get("group_mean"), dict):
+        qc = dict(qc)
+        qc["group_mean"] = {int(k): v for k, v in qc["group_mean"].items()}
     md = render_report_markdown(
-        r, ic_rows, payload.get("quintile_composite"), payload.get("meta", {}), cfg,
+        r, ic_rows, qc, payload.get("meta", {}), saved_cfg,
         board_snapshot=board if board is not None and len(board) else None,
         concept_snapshot=concept if concept is not None and len(concept) else None,
         breadth_snapshot=payload.get("breadth_snapshot") or None,
@@ -331,8 +337,8 @@ def _rebuild_report_from_artifacts(cfg, out: Path) -> None:
     )
     (out / "backtest_report.md").write_text(md, encoding="utf-8")
     (out / "backtest_report.html").write_text(md_to_html(md, "A股多因子回测报告"), encoding="utf-8")
-    horizon = int(cfg["factors"].get("ic_forward_days", 5))
-    ic_md = render_ic_markdown(ic_rows, [payload["quintile_composite"]] if payload.get("quintile_composite") else [], f"因子 IC 检验报告（持有期 {horizon} 日）")
+    horizon = int(saved_cfg["factors"].get("ic_forward_days", 5))
+    ic_md = render_ic_markdown(ic_rows, [qc] if qc else [], f"因子 IC 检验报告（持有期 {horizon} 日）")
     (out / "ic_report.md").write_text(ic_md, encoding="utf-8")
     (out / "ic_report.html").write_text(md_to_html(ic_md, "因子 IC 检验报告"), encoding="utf-8")
 

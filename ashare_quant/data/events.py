@@ -43,7 +43,9 @@ def _quarter_ends(start: str, end: str, lookback_days: int = 450) -> list[str]:
     财报预告/快报/分红预案的公告日期通常晚于报告期 1~12 个月，因此从 start 往前多取约 15 个月。
     """
     s = pd.Timestamp(start) - pd.Timedelta(days=lookback_days)
-    dates = pd.date_range(start=s, end=pd.Timestamp(end), freq="QE")
+    # 包含 end 所在的当季报告期（如 2026-12-25 时需包含 20261231 的全年预告）
+    e = pd.Timestamp(end) + pd.offsets.QuarterEnd(0)
+    dates = pd.date_range(start=s, end=e, freq="QE")
     return [d.strftime("%Y%m%d") for d in dates]
 
 

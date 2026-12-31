@@ -56,7 +56,10 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
     try:
         from ashare_quant.data.pit import a_share_codes_in_period, fetch_stock_basic
 
+        from ashare_quant.utils import normalize_code
+
         basic = fetch_stock_basic(cache_dir, refresh=refresh)
+        basic["code"] = basic["code"].map(normalize_code)
         codes_master = a_share_codes_in_period(basic, start, end, exclude_bj=exclude_bj)
     except Exception as exc:  # noqa: BLE001
         logger.warning("baostock 股票基础信息失败，退回当前股票列表: %s", exc)
@@ -67,8 +70,10 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
     # 名称表（含已退市股票的曾用名/最后简称）
     name_map = dict(zip(stock_list["code"].astype(str), stock_list["name"]))
     if basic is not None:
+        from ashare_quant.utils import normalize_code
+
         b = basic[basic["type"] == "1"].copy()
-        b["code"] = b["code"].astype(str).str.zfill(6)
+        b["code"] = b["code"].map(normalize_code)
         for c, n in zip(b["code"], b["code_name"]):
             name_map.setdefault(str(c), str(n))
     stock_list = pd.DataFrame({"code": list(name_map.keys()), "name": list(name_map.values())})
@@ -76,7 +81,10 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
     prep_dir = cache_dir / "prepared"
     import hashlib
 
-    sel_key = hashlib.md5(f"pit|bj{int(exclude_bj)}|{start}|{end}".encode("utf-8")).hexdigest()[:8]
+    codes_digest = hashlib.md5(",".join(sorted(codes_master)).encode("utf-8")).hexdigest()[:8]
+    sel_key = hashlib.md5(
+        f"pit|bj{int(exclude_bj)}|{start}|{end}|{len(codes_master)}|{codes_digest}".encode("utf-8")
+    ).hexdigest()[:12]
     prep_path = prep_dir / f"bars_{start}_{end}_{adjust}_pit_{sel_key}.parquet"
     bars = None if refresh else _read_table(prep_path)
     failures: list[dict] = []
@@ -120,8 +128,10 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
             # 其余股票按非 ST 处理（残余局限：历史上曾 ST 后又摘帽的股票无法识别）。
             st_candidates = set(_st_codes_from_names(stock_list))
             if basic is not None:
+                from ashare_quant.utils import normalize_code as _nc
+
                 b2 = basic[(basic["type"] == "1")].copy()
-                b2["code"] = b2["code"].astype(str).str.zfill(6)
+                b2["code"] = b2["code"].map(_nc)
                 st_candidates |= _st_codes_from_names(b2.rename(columns={"code_name": "name"}))
                 dl = b2[(b2["outDate"] != "") & (b2["outDate"] >= start) & (b2["outDate"] <= end)]
                 st_candidates |= set(dl["code"].astype(str))
@@ -134,6 +144,12 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
                         st_daily.shape, 100.0 * float(st_daily.values.mean()) if st_daily.size else 0.0)
         except Exception as exc:  # noqa: BLE001
             logger.warning("每日 ST 状态拉取失败，退回快照口径: %s", exc)
+            st_daily = pd.DataFrame(
+                False, index=pd.DatetimeIndex(pd.to_datetime(calendar)), columns=panel_codes
+            )
+            snap_st = _st_codes_from_names(stock_list) & set(panel_codes)
+            if snap_st:
+                st_daily.loc[:, sorted(snap_st)] = True
 
     # THS 板块指数接口对长区间不稳定（分页/历史深度受限），只取近一年用于板块动量快照
     ths_start = (pd.Timestamp(end) - pd.Timedelta(days=400)).strftime("%Y-%m-%d")
@@ -154,7 +170,7 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
     meta = {
         "source": "akshare",
         "st_mode": "daily_isST" if st_daily is not None else "snapshot_fallback",
-        "universe_mode": "pit_including_delisted_and_st",
+        "universe_mode": "pit_including_delisted_and_st" if basic is not None else "current_list_fallback",
         "n_delisted_in_period": int(
             (basic[(basic["type"] == "1") & (basic["outDate"] != "") & (basic["outDate"] >= start) & (basic["outDate"] <= end)].shape[0])
         ) if basic is not None else 0,

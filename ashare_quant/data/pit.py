@@ -41,6 +41,9 @@ def fetch_stock_basic(cache_dir: Path, refresh: bool = False) -> pd.DataFrame:
     if not refresh and path.exists():
         df = pd.read_parquet(path)
         if len(df):
+            df["code"] = df["code"].map(normalize_code)
+            df["outDate"] = df["outDate"].fillna("").astype(str)
+            df["ipoDate"] = df["ipoDate"].fillna("").astype(str)
             return df
     bs = _bs_login()
     try:
@@ -64,7 +67,7 @@ def a_share_codes_in_period(basic: pd.DataFrame, start: str, end: str, exclude_b
     df = basic[basic["type"] == "1"].copy()
     df = df[df["ipoDate"] <= end]
     df = df[(df["outDate"] == "") | (df["outDate"] >= start)]
-    codes = df["code"].astype(str).str.zfill(6).tolist()
+    codes = df["code"].map(normalize_code).tolist()
     if exclude_bj:
         codes = [c for c in codes if not (c.startswith(("4", "8")) or c.startswith("92"))]
     return sorted(set(codes))

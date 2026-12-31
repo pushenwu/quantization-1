@@ -33,12 +33,17 @@ def test_ic_and_quintile_on_synthetic():
 
 
 def test_limit_thresholds():
-    lim = limit_thresholds(pd.Index(["600000", "300001", "688001", "920001", "000001"]), st_codes={"000001"})
+    lim = limit_thresholds(
+        pd.Index(["600000", "300001", "688001", "920001", "000001", "300002", "688002"]),
+        st_codes={"000001", "300002", "688002"},
+    )
     assert lim["600000"] == 10.0
     assert lim["300001"] == 20.0
     assert lim["688001"] == 20.0
     assert lim["920001"] == 30.0
-    assert lim["000001"] == 5.0
+    assert lim["000001"] == 5.0       # 主板 ST 5%
+    assert lim["300002"] == 20.0      # 创业板 ST 仍 20%
+    assert lim["688002"] == 20.0      # 科创板 ST 仍 20%
 
 
 def test_backtest_runs_and_is_t_plus_1():
@@ -90,3 +95,23 @@ def test_st_daily_is_point_in_time():
     el = compute_eligible(ds, bundle.panels, cfg)
     assert el.loc[dates < cutoff, code].any(), "ST 生效前该股票应可交易"
     assert not el.loc[dates >= cutoff, code].any(), "ST 生效后该股票应被剔除"
+
+
+def test_stock_basic_cache_normalizes_prefixed_codes(tmp_path):
+    from ashare_quant.data.pit import a_share_codes_in_period, fetch_stock_basic
+
+    df = pd.DataFrame({
+        "code": ["sh.600083", "sz.000001"],
+        "code_name": ["*ST某", "平安银行"],
+        "ipoDate": ["1990-01-01", "1991-01-01"],
+        "outDate": ["2025-01-01", ""],
+        "type": ["1", "1"],
+        "status": ["1", "1"],
+    })
+    meta = tmp_path / "meta"
+    meta.mkdir(parents=True)
+    df.to_parquet(meta / "stock_basic.parquet", index=False)
+    b = fetch_stock_basic(tmp_path)
+    assert set(b["code"]) == {"600083", "000001"}
+    codes = a_share_codes_in_period(b, "2022-09-01", "2026-12-25")
+    assert "600083" in codes and "000001" in codes

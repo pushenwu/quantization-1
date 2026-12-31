@@ -109,13 +109,14 @@ def render_ic_markdown(ic_rows: list[dict[str, Any]], quintile_rows: list[dict[s
         q_headers = ["口径", "Q1(最低)", "Q2", "Q3", "Q4", "Q5(最高)", "Q5-Q1 均值", "Q5-Q1 年化", "多空胜率", "多空夏普"]
         q_rows = []
         for r in quintile_rows:
+            gm = {int(k): v for k, v in (r.get("group_mean") or {}).items()}
             q_rows.append([
                 r["name"],
-                pct(r.get("group_mean", {}).get(1)),
-                pct(r.get("group_mean", {}).get(2)),
-                pct(r.get("group_mean", {}).get(3)),
-                pct(r.get("group_mean", {}).get(4)),
-                pct(r.get("group_mean", {}).get(5)),
+                pct(gm.get(1)),
+                pct(gm.get(2)),
+                pct(gm.get(3)),
+                pct(gm.get(4)),
+                pct(gm.get(5)),
                 pct(r.get("long_short_mean")),
                 pct(r.get("long_short_annualized")),
                 pct(r.get("long_short_win_rate"), 1),

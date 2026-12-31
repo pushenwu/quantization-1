@@ -1,16 +1,16 @@
 {
   "metrics": {
-    "total_return": -0.18821949961594076,
-    "annualized_return": -0.06973065842463155,
-    "annualized_volatility": 0.2885498275701562,
-    "sharpe": -0.10669311130318955,
-    "max_drawdown": -0.42210299903418613,
-    "calmar": -0.1651982065613897,
-    "daily_win_rate": 0.49313186813186816,
+    "total_return": -0.17961343994164414,
+    "annualized_return": -0.06632388999527039,
+    "annualized_volatility": 0.2885115259006258,
+    "sharpe": -0.09410323146796949,
+    "max_drawdown": -0.43543580855496256,
+    "calmar": -0.15231611340227824,
+    "daily_win_rate": 0.48626373626373626,
     "n_days": 728,
-    "annualized_turnover": 85.33019796600422,
-    "n_trades": 7935,
-    "trade_win_rate": 0.4509702457956016
+    "annualized_turnover": 85.341887501808,
+    "n_trades": 7949,
+    "trade_win_rate": 0.45016826300802487
   },
   "benchmark_metrics": {
     "sh000300": {
@@ -22,8 +22,8 @@
       "calmar": 0.2380826450904579,
       "daily_win_rate": 0.5082417582417582,
       "n_days": 728,
-      "excess_annualized_return": -0.1243814711527349,
-      "information_ratio": -0.48477891851801924
+      "excess_annualized_return": -0.12097470272337374,
+      "information_ratio": -0.4676858446395853
     },
     "sh000905": {
       "total_return": 0.18858443665780866,
@@ -34,8 +34,8 @@
       "calmar": 0.17593357017912456,
       "daily_win_rate": 0.5,
       "n_days": 728,
-      "excess_annualized_return": -0.13144494540904272,
-      "information_ratio": -0.6697726230952296
+      "excess_annualized_return": -0.12803817697968156,
+      "information_ratio": -0.6515411146245472
     },
     "sh000852": {
       "total_return": 0.03395385344418478,
@@ -46,8 +46,8 @@
       "calmar": 0.03045111836664412,
       "daily_win_rate": 0.5315934065934066,
       "n_days": 728,
-      "excess_annualized_return": -0.08137192243971736,
-      "information_ratio": -0.49981464061446046
+      "excess_annualized_return": -0.0779651540103562,
+      "information_ratio": -0.47927431804399057
     }
   },
   "params": {
@@ -65,7 +65,7 @@
     "price_adjust": "qfq",
     "n_days": 728,
     "n_signals": 146,
-    "universe_size_mean": 4882.405219780219,
+    "universe_size_mean": 4869.615384615385,
     "latest_signal_date": "2026-12-25",
     "weights": {
       "event_score": 0.2,
@@ -84,10 +84,10 @@
     }
   },
   "yearly": {
-    "2023": 0.021682210996797124,
-    "2024": 0.1276899559971041,
-    "2025": 0.03632108570764192,
-    "2026": -0.32010987045770334
+    "2023": 0.021626977005187564,
+    "2024": 0.17061301286434927,
+    "2025": 0.026136947315410275,
+    "2026": -0.3314906099455822
   },
   "meta": {
     "source": "akshare",
@@ -102,7 +102,7 @@
     "failures": [],
     "events_rows": 130783,
     "industry_rows": 5567,
-    "n_bars": 5320587,
+    "n_bars": 5320588,
     "backtest_date": "2026-12-25"
   },
   "breadth_snapshot": {
@@ -111,67 +111,160 @@
     "advance_ratio": 0.13793103396892548,
     "limit_up": 30.0,
     "limit_up_ratio": 0.005578281823545694,
-    "total_amount": 1226399285248.0
+    "total_amount": 1226399809536.0
   },
   "quintile_composite": {
     "name": "综合打分",
     "group_mean": {
-      "1": -0.001388622478466717,
-      "2": 0.0034054511302270903,
-      "3": 0.0038113398717048597,
-      "4": 0.003751041128031514,
-      "5": 0.0032800172947812785
+      "1": -0.001256324613160846,
+      "2": 0.0034529239856609436,
+      "3": 0.003858554755935574,
+      "4": 0.0038107052068396567,
+      "5": 0.0033468211233568133
     },
-    "long_short_mean": 0.004668639757485936,
-    "long_short_annualized": 0.2352994437772912,
+    "long_short_mean": 0.0046031457356069064,
+    "long_short_annualized": 0.2319985450745881,
     "long_short_win_rate": 0.5878284923928078,
-    "long_short_sharpe": 1.5273814563999868
+    "long_short_sharpe": 1.505500710535812
   },
   "robustness": [
     {
       "name": "composite",
       "mid_date": "2025-07-01",
-      "ic_first": 0.06867385125169323,
-      "icir_first": 0.6030407360114166,
-      "ic_second": 0.054283193669326296,
-      "icir_second": 0.5068233743544441,
+      "ic_first": 0.06890429252154474,
+      "icir_first": 0.6032142735216263,
+      "ic_second": 0.05368249424843803,
+      "icir_second": 0.5002403742194818,
       "sign_consistent": true
     },
     {
       "name": "family_event",
       "mid_date": "2025-07-01",
-      "ic_first": 0.005124741884237724,
-      "icir_first": 0.09565797465178058,
-      "ic_second": 0.006710004606914124,
-      "icir_second": 0.22255028111179234,
+      "ic_first": 0.004715565227948003,
+      "icir_first": 0.08868711628645763,
+      "ic_second": 0.006384258614729352,
+      "icir_second": 0.21156791019346624,
       "sign_consistent": true
     },
     {
       "name": "family_volatility",
       "mid_date": "2025-07-01",
-      "ic_first": 0.044134073161842834,
-      "icir_first": 0.2247313206201135,
-      "ic_second": 0.04629398912366555,
-      "icir_second": 0.2631457578526101,
+      "ic_first": 0.04328623761897329,
+      "icir_first": 0.2198264441753374,
+      "ic_second": 0.045157609130737866,
+      "icir_second": 0.2560848035874892,
       "sign_consistent": true
     },
     {
       "name": "family_speed",
       "mid_date": "2025-07-01",
-      "ic_first": 0.045213018268462433,
-      "icir_first": 0.3519656185233159,
-      "ic_second": 0.019726644596549263,
-      "icir_second": 0.17098410430216746,
+      "ic_first": 0.04593057674237231,
+      "icir_first": 0.35663391638724323,
+      "ic_second": 0.019971161340649145,
+      "icir_second": 0.17283151430678606,
       "sign_consistent": true
     },
     {
       "name": "family_sector",
       "mid_date": "2025-07-01",
-      "ic_first": 0.0646334435242549,
-      "icir_first": 0.35970482949529387,
-      "ic_second": 0.05452280157457814,
-      "icir_second": 0.3287688292236272,
+      "ic_first": 0.06581261671962213,
+      "icir_first": 0.36547295517850814,
+      "ic_second": 0.05518744007218933,
+      "icir_second": 0.33215288291332357,
       "sign_consistent": true
     }
-  ]
+  ],
+  "config": {
+    "data": {
+      "source": "akshare",
+      "start_date": "2022-09-01",
+      "end_date": "2026-12-25",
+      "adjust": "qfq",
+      "cache_dir": "data/cache",
+      "workers": 8,
+      "bar_source": "auto",
+      "max_retries": 3,
+      "retry_wait": 1.5,
+      "benchmark": "sh000300",
+      "benchmark2": "sh000905",
+      "synthetic_seed": 42,
+      "ths_industry": true,
+      "ths_concepts": [
+        "人工智能",
+        "芯片概念",
+        "新能源汽车",
+        "机器人概念",
+        "低空经济",
+        "算力租赁",
+        "光伏概念",
+        "军工",
+        "创新药",
+        "数据要素"
+      ],
+      "universe": {
+        "exclude_st": true,
+        "exclude_bj": true,
+        "min_list_days": 60,
+        "min_avg_amount": 20000000.0,
+        "min_price": 1.0
+      }
+    },
+    "backtest": {
+      "start_date": "2023-12-25",
+      "end_date": "2026-12-25",
+      "warmup_start": "2022-12-01",
+      "top_n": 30,
+      "rebalance_days": 5,
+      "initial_capital": 1000000.0,
+      "commission": 0.00025,
+      "stamp_tax": 0.0005,
+      "slippage": 0.001,
+      "limit_buffer": 0.005
+    },
+    "factors": {
+      "event": {
+        "half_life_days": 10,
+        "earnings_lookback_days": 90
+      },
+      "weights": {
+        "event_score": 0.2,
+        "vol_20": -0.05,
+        "vol_anomaly": -0.05,
+        "atr_ratio_14": -0.05,
+        "max_drawdown_60": 0.05,
+        "downside_vol_20": -0.05,
+        "speed_5": -0.1,
+        "speed_accel": -0.08,
+        "close_pos_5": -0.07,
+        "intraday_strength_5": -0.05,
+        "ind_mom_20": -0.08,
+        "rel_strength_20": -0.12,
+        "ind_amount_growth": -0.05
+      },
+      "families": {
+        "event": [
+          "event_score"
+        ],
+        "volatility": [
+          "vol_20",
+          "vol_anomaly",
+          "atr_ratio_14",
+          "max_drawdown_60",
+          "downside_vol_20"
+        ],
+        "speed": [
+          "speed_5",
+          "speed_accel",
+          "close_pos_5",
+          "intraday_strength_5"
+        ],
+        "sector": [
+          "ind_mom_20",
+          "rel_strength_20",
+          "ind_amount_growth"
+        ]
+      },
+      "ic_forward_days": 5
+    }
+  }
 }

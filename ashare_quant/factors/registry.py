@@ -58,11 +58,14 @@ def compute_eligible(dataset: Dataset, panels: dict[str, pd.DataFrame], cfg: dic
         & (amt20 >= float(u.get("min_avg_amount", 0.0)))
         & (close >= float(u.get("min_price", 0.0)))
     )
-    # ST 状态按日判断（PIT）：当日被实施风险警示的股票不可买入；未收录历史状态的股票按非 ST 处理
+    # ST 状态按日判断（PIT）：当日被实施风险警示的股票不可买入；无每日状态时退回静态快照黑名单
     st_daily = getattr(dataset, "st_daily", None)
-    if u.get("exclude_st", True) and st_daily is not None and len(st_daily):
-        stm = st_daily.reindex(index=close.index, columns=close.columns).fillna(False).astype(bool)
-        ok = ok & (~stm)
+    if u.get("exclude_st", True):
+        if st_daily is not None and len(st_daily):
+            stm = st_daily.reindex(index=close.index, columns=close.columns).fillna(False).astype(bool)
+            ok = ok & (~stm)
+        elif getattr(dataset, "st_codes", None):
+            ok = ok & (~ok.columns.isin(dataset.st_codes))
     keep = [c for c in codes if c not in excl]
     return ok[keep]
 
