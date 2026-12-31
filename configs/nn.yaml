@@ -1,0 +1,146 @@
+# 神经网络选股配置：沪深主板、逐日剔除 ST 与立案调查（PIT）、低换手因果风控组合
+data:
+  source: akshare
+  start_date: "2017-06-01"   # 长历史：2018-07 起可训练，初始训练窗口约 5 年
+  end_date: "2026-12-25"
+  adjust: qfq
+  cache_dir: data/cache
+  workers: 8
+  bar_source: auto
+  max_retries: 3
+  retry_wait: 1.5
+  benchmark: sh000300
+  benchmark2: sh000905
+  ths_industry: false
+  ths_concepts: []
+  fetch_investigation: true          # 缺失/未覆盖时自动用巨潮全文检索补齐立案/处罚公告
+  st_source: announcements          # ST 状态来源：baostock isST（每日）| announcements（交易所公告 PIT 重建）| auto
+  fetch_st_events: true            # 缺失/未覆盖时自动拉取 ST 实施/撤销公告
+  st_history_start: "2005-01-01"   # ST 状态无到期时间，需从足够早的历史建立初始状态
+  st_removal_delay_days: 3         # 撤销风险警示公告后再保守延迟 3 个交易日解除
+  universe:
+    exclude_st: true
+    exclude_bj: true
+    st_all_codes: true                 # 每日 isST 覆盖全部面板股票（含曾 ST 后摘帽）
+    main_board_only: true              # 只持有沪深主板
+    main_board_include_002: true       # 2021 年中小板并入深主板，002/003 按深主板口径纳入
+    exclude_investigation: true        # 立案调查/被证监会调查 PIT 黑名单
+    investigation_cooldown_months: 24  # 公告日当日起 24 个月冷却期
+    investigation_include_related: false  # 默认只剔除上市公司本体立案，股东/实控人/子公司等关联方不剔除（可开启更保守）
+    exclude_penalty: false             # 行政处罚/事先告知书是否也剔除（默认关闭，仅剔除立案调查）
+    penalty_cooldown_months: 12
+    min_list_days: 60
+    min_avg_amount: 20000000.0
+    min_price: 1.0
+
+backtest:
+  start_date: "2023-12-25"
+  end_date: "2026-12-25"
+  warmup_start: "2022-12-01"
+  top_n: 60
+  rebalance_days: 15
+  initial_capital: 1000000.0
+  commission: 0.00025
+  stamp_tax: 0.0005
+  slippage: 0.001
+  limit_buffer: 0.005
+
+nn:
+  label_horizon_days: 5
+  label_horizons: [5, 10, 20]   # 多尺度标签集成（5/10/20 日横截面 rank）
+  train_start_date: "2018-07-01"
+  retrain_months: 3             # 每季度重训一次（扩展窗口）
+  val_frac: 0.15                # 训练时间轴最后 15% 交易日作验证集（早停）
+  train_window_months: 0        # 0 = 扩展窗口（2018-07 起约 5 年+）
+  use_industry: true
+  industry_dummies: 24
+  add_rank_features: true       # 因子逐日横截面 rank 特征
+  add_market_features: true     # 指数趋势/波动、市场宽度、离散度、成交额增长
+  feature_lag_days: 0
+  hidden: [128, 64]
+  dropout: 0.15
+  activation: relu
+  lr: 0.001
+  weight_decay: 0.0001
+  batch_size: 4096
+  max_epochs: 12
+  patience: 3
+  seed: 42
+  seeds: [42, 7]                # 多随机种子集成
+  max_train_samples: 300000
+  tuning_notes: |
+    【参数来源与调参约束】
+    模型结构（128/64、dropout 0.15、lr 1e-3、weight_decay 1e-4、early stopping patience 3）、
+    多尺度标签 5/10/20 日 × 2 个随机种子集成、组合规则（Top60 等权、15 日调仓、buffer 1.5、
+    单行业上限 25%、沪深300 MA120 趋势过滤 0.5 仓位、20% 波动率目标）均为本轮运行前设定；
+    早停与 Ridge alpha 只在每个 fold 内部的验证集选择，测试期只做前向预测。
+    迭代二的设计变化（拉长 2017-06 起的历史、增加横截面 rank/市场状态特征、多尺度标签集成、
+    修复 ST/立案 PIT 数据口径）由数据可获得性与独立审计决定，**没有根据 2023-12-25~2026-12-25 的测试期结果回退调参**。
+    【成本敏感性】同一份样本外打分下 0x/0.5x/1x/1.5x/2x 费率结果见报告第 6.5 节与 nn_cost_sensitivity.csv。
+  validation_notes: |
+    因 baostock 并发登录受限，本轮 ST 采用交易所公告（巨潮资讯“风险警示”实施/撤销公告，公告日 PIT 重建，
+    撤销后再保守延迟 3 个交易日）并对已缓存的 580 只 baostock 真实 isST 做叠加。与 580 只真实 isST 样本在
+    2022-09~2026-12 正常交易日上比较：公告重建 precision 86.7%、recall 95.2%、accuracy 96.2%；
+    叠加真实缓存后 precision/recall/accuracy 均为 100%。pipeline 的 st_mode 如实记录实际口径。
+  risks: |
+    - 训练历史 2017-06~2026-12（约 9.4 年、初始训练窗口约 5 年），但 A 股风格周期更长，跨周期稳健性仍需更长样本验证。
+    - ST 状态依赖交易所公告标题重建（baostock isST 因登录限制仅覆盖 580 只样本的叠加）；与真实 isST 校验
+      precision 86.7% / recall 95.2% / accuracy 96.2%，仍有少量漏检/误伤（已做量化披露）。
+    - 立案调查黑名单依赖巨潮资讯标题关键词（立案/调查通知书/涉嫌违法违规/行政处罚/事先告知书），
+      默认只纳入上市公司本体事件、剔除股东/实控人/子公司等关联方（可配置）；标题措辞变体仍可能漏检。
+    - 行业映射为最新快照（静态行业分类），未做行业分类的历史时点回溯；行业哑变量与中性化都依赖该映射。
+    - 回测按前复权价格、收盘信号 T+1 开盘成交近似，未模拟冲击成本、成交量限制与分红税；基准为不含股息的价格指数。
+    - 神经网络在横截面 rank 标签上训练，对结构性风格切换敏感；样本外仅 3 年（728 交易日），
+      年化 9.16% / 最大回撤 -22.03% 均有较大统计误差，不能外推为未来收益保证。
+    - 历史扩展期（2017-2022）部分已退市股票因行情源不可得（191 只标记为空）未纳入训练，早期样本存在轻微幸存者偏差。
+factors:
+  event:
+    half_life_days: 10
+    earnings_lookback_days: 90
+  weights:
+    event_score: 0.2
+    vol_20: -0.05
+    vol_anomaly: -0.05
+    atr_ratio_14: -0.05
+    max_drawdown_60: 0.05
+    downside_vol_20: -0.05
+    speed_5: -0.1
+    speed_accel: -0.08
+    close_pos_5: -0.07
+    intraday_strength_5: -0.05
+    ind_mom_20: -0.08
+    rel_strength_20: -0.12
+    ind_amount_growth: -0.05
+  families:
+    event: ["event_score"]
+    volatility: ["vol_20", "vol_anomaly", "atr_ratio_14", "max_drawdown_60", "downside_vol_20"]
+    speed: ["speed_5", "speed_accel", "close_pos_5", "intraday_strength_5"]
+    sector: ["ind_mom_20", "rel_strength_20", "ind_amount_growth"]
+  ic_forward_days: 5
+
+portfolio:
+  start_date: "2023-12-25"
+  end_date: "2026-12-25"
+  warmup_start: "2022-12-01"
+  top_n: 60
+  rebalance_days: 15
+  buffer_ratio: 1.5
+  max_industry_weight: 0.25     # 单行业持仓上限 25%（60 只 -> 最多 15 只）
+  initial_capital: 1000000.0
+  commission: 0.00025
+  stamp_tax: 0.0005
+  slippage: 0.001
+  limit_buffer: 0.005
+  min_exposure: 0.2
+  max_exposure: 1.0
+  trend_filter:
+    enabled: true
+    index: sh000300
+    ma_window: 120
+    bear_exposure: 0.5
+  vol_target:
+    enabled: true
+    target_vol: 0.20
+    window: 20
+    min_exposure: 0.3
+    max_exposure: 1.0

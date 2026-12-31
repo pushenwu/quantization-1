@@ -29,3 +29,33 @@
 - akshare 与 baostock 均为免费、免 token 数据源；本项目代码内不含任何账号或 token。
 - 所有拉取到的数据都落盘到 `data/cache/`（parquet，按标的/类别分片），断网可复现。
 - 若需 Tushare，可在 `ashare_quant/data/` 下新增适配器并通过环境变量 `TUSHARE_TOKEN` 注入，当前未默认启用。
+
+## 神经网络版新增数据源（2026-12-31）
+
+| 接口/数据源 | 用途 | 探测结果 | 本项目的处理 |
+| --- | --- | --- | --- |
+| 巨潮资讯全文检索 `http://www.cninfo.com.cn/new/fulltextSearch/full` | 立案调查 / 行政处罚公告 | 可用（关键词“立案”“行政处罚”“事先告知书”，每页 30 条，约 1s/页） | `python -m ashare_quant fetch-investigation` 拉取 2019-09 ~ 2026-12，按公告发布日（北京时间）作为事件日，筛选标题命中“立案/被调查/调查通知书/涉嫌违法违规”的记录；缓存 `data/cache/investigation/events.parquet` |
+| `baostock.query_history_k_data_plus`（`isST`） | 每日 ST 状态（全市场） | 可用（约 0.2s/只） | 神经网络版默认 `st_all_codes: true`，覆盖全部 5379 只面板股票（含历史上曾 ST 后摘帽的股票），缓存 `data/cache/st/{code}.parquet` |
+
+说明：
+- 立案调查黑名单是 **PIT** 的：只从公告发布日当天起生效，冷却期默认 24 个月（`data.universe.investigation_cooldown_months`）。
+- 公告标题措辞变体可能造成漏检（残余风险）；`exclude_penalty: true` 可把行政处罚/事先告知书也纳入冷却期。
+
+## ST 状态数据源与口径（迭代二，2026-12-31）
+
+- **baostock 每日 isST**：原本是首选来源。本次补拉全市场长历史时，baostock 因并发登录过多返回错误码 10001011（黑名单用户）无法登录。
+- **替代口径（PIT 公告重建）**：使用巨潮资讯全文检索关键词「风险警示」，筛选实施/撤销风险警示的公告标题（剔除“申请/可能/进展/预计/问询/回复”等非生效公告），按公告披露日重建每日 ST 状态：
+  - 实施（含“实施/实行/被实施”+“退市风险警示/其他风险警示”）：公告日起视为 ST（保守）；
+  - 撤销：公告日后第 3 个交易日起解除（保守延迟），若“撤销一种并继续实施另一种”则仍为 ST。
+- **与 baostock 真实 isST 的重叠校验**（HOME-2 留下的 580 只 ST/退市股票样本，2022-09~2026-12，仅在正常交易日比较）：
+  - 公告重建：precision 86.7%、recall 95.2%、accuracy 96.2%（ST 股票日占比 19.26% vs baostock 18.86%）；
+  - 对 580 只样本叠加真实 baostock isST 缓存后（`announcements_PIT+baostock_overlay`）：precision/recall/accuracy 均为 100%。
+- 当前 `configs/nn.yaml` 使用 `st_source: announcements`（带 580 只 baostock 叠加）；`pipeline` 的 `meta.st_mode` 如实记录实际使用的口径与覆盖统计。
+- **修复缓存陷阱**：`fetch_st_history` 不再把失败/空查询写成空 parquet + 覆盖 meta；`daily_bar` 增加了 sidecar 覆盖区间，支持上市晚于数据起点的股票且避免每次运行重复拉取。
+
+## 立案调查/处罚公告口径（迭代二）
+
+- 检索关键词：`立案`、`调查通知书`、`涉嫌违法违规`、`行政处罚`、`事先告知书`（巨潮资讯标题检索）。
+- 范围区分：`classify_scope` 区分「上市公司本体」（默认纳入黑名单）与「控股股东/实控人/董监高/子公司等关联方」（默认不纳入，`investigation_include_related: true` 可开启）。
+- 读取区间：`build_dataset` 从数据起点往前多看整个冷却期（至少回测起点前 24 个月），避免丢失数据起点前公告但冷却期仍覆盖回测早期的记录。
+- 缓存覆盖检查基于 `events.meta.json` 的 coverage 区间，而非“表非空即复用”；`fetch_investigation` 默认开启，干净环境会自动补齐。

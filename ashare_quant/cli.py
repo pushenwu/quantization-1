@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import time
 from pathlib import Path
@@ -367,19 +368,282 @@ def cmd_pipeline(args) -> None:
     print(f"pipeline 完成: 年化 {res.metrics.get('annualized_return', 0)*100:.2f}%, 报告 {out / 'backtest_report.md'}")
 
 
+def _score_ic_summary(score: pd.DataFrame, data, start, end) -> dict:
+    """测试期逐日 RankIC（score 对 T+1 开盘 → T+1+h 开盘收益）。"""
+    from ashare_quant.ml.walkforward import spearman
+
+    dates = data.dates
+    mask = (dates >= pd.Timestamp(start)) & (dates <= pd.Timestamp(end))
+    sv = score.reindex(index=dates, columns=data.codes).to_numpy(dtype="float64")
+    ics = []
+    for t in np.where(mask)[0]:
+        m = data.elig[t] & np.isfinite(sv[t]) & np.isfinite(data.fwd_ret[t])
+        if m.sum() >= 30:
+            ic = spearman(sv[t][m], data.fwd_ret[t][m].astype(float))
+            if np.isfinite(ic):
+                ics.append(ic)
+    arr = np.asarray(ics, dtype=float)
+    if not len(arr):
+        return {"n_days": 0, "rank_ic_mean": np.nan, "rank_ic_std": np.nan, "icir": np.nan, "t_stat": np.nan, "positive_rate": np.nan}
+    mean, std = float(arr.mean()), float(arr.std(ddof=1))
+    icir = mean / std if std > 0 else np.nan
+    return {
+        "n_days": int(len(arr)),
+        "rank_ic_mean": mean,
+        "rank_ic_std": std,
+        "icir": icir,
+        "t_stat": float(icir * np.sqrt(len(arr))) if np.isfinite(icir) else np.nan,
+        "positive_rate": float((arr > 0).mean()),
+    }
+
+
+def cmd_fetch_investigation(args) -> None:
+    cfg = load_config(args.config)
+    from ashare_quant.data.investigation import fetch_investigation_events
+
+    dc = cfg["data"]
+    cache_dir = Path(dc["cache_dir"])
+    # 多取 36 个月历史，保证回测起点时仍在冷却期内的公告也被纳入
+    fetch_start = (pd.Timestamp(dc["start_date"]) - pd.DateOffset(months=36)).strftime("%Y-%m-%d")
+    ev = fetch_investigation_events(cache_dir, fetch_start, dc["end_date"], workers=int(dc.get("workers", 8)), refresh=args.refresh)
+    out = cache_dir / "investigation" / "events.parquet"
+    ev.to_parquet(out, index=False)
+    print(f"立案/处罚公告事件: {len(ev)} 条，写入 {out}")
+    if len(ev):
+        print(ev["event_type"].value_counts().to_dict())
+
+
+def _build_result_analysis(res, ic_rows, ablation_rows, yearly_map) -> str:
+    m = res.metrics
+    ann = m.get("annualized_return", np.nan)
+    mdd = m.get("max_drawdown", np.nan)
+    ok_ret = np.isfinite(ann) and ann > 0.08
+    ok_dd = np.isfinite(mdd) and mdd > -0.25
+    nn_ic = next((r for r in ic_rows if r["score"] == "nn_ensemble"), {})
+    lin_ic = next((r for r in ic_rows if r["score"] == "linear_composite"), {})
+    lines = [
+        f"样本外结论：最大回撤 {_fmt_pct(mdd)}（{'达到' if ok_dd else '未达到'} <25% 目标），"
+        f"年化收益 {_fmt_pct(ann)}（{'达到' if ok_ret else '未达到'} >8% 目标）。",
+        f"- 打分有效性：NN 集成测试期 RankIC {_fmt_num(nn_ic.get('rank_ic_mean'), 4)}"
+        f"（ICIR {_fmt_num(nn_ic.get('icir'), 3)}），线性合成对照 RankIC {_fmt_num(lin_ic.get('rank_ic_mean'), 4)}"
+        f"（ICIR {_fmt_num(lin_ic.get('icir'), 3)}）。",
+        f"- 组合表现：年化波动 {_fmt_pct(m.get('annualized_volatility'))}，夏普 {_fmt_num(m.get('sharpe'), 3)}，"
+        f"年换手 {_fmt_num(m.get('annualized_turnover'), 2)} 倍，平均仓位 {_fmt_num(m.get('avg_exposure'), 2)}；"
+        f"分年收益 " + "、".join(f"{y} {v * 100:.2f}%" for y, v in yearly_map.items()) + "。",
+        "- 本结果为预设配置的 walk-forward 样本外结果（迭代二：长历史 + 多尺度/多种子集成 + ST/立案 PIT 修复后重跑），"
+        "未依据测试期表现调参；若未达标，需在新的独立样本或前置冻结的参数上继续研究，而不是在测试集上回退调参。",
+    ]
+    return "\n".join(lines)
+
+
+def cmd_nn(args) -> None:
+    from ashare_quant.ml.dataset import build_nn_data
+    from ashare_quant.ml.walkforward import cross_section_pct_rank, walk_forward_ensemble
+    from ashare_quant.model.nn_report import render_nn_report_markdown
+    from ashare_quant.model.portfolio import run_portfolio_backtest
+
+    cfg = load_config(args.config)
+    if args.source:
+        cfg["data"]["source"] = args.source
+    out = _ensure_out(args.out)
+    t0 = time.time()
+    ds = build_dataset(cfg)
+    bundle = compute_factors(cfg, ds, keep_panels=True)
+    panels = bundle.panels
+    print(f"数据与因子就绪 {time.time() - t0:.1f}s；可交易股票池 {bundle.eligible.shape}")
+
+    data = build_nn_data(bundle, ds, panels, cfg)
+    horizons = list(data.meta.get("label_horizons", [data.primary_horizon]))
+    seeds = list(cfg["nn"].get("seeds", [int(cfg["nn"].get("seed", 42))]))
+    print(f"NN 样本: dates={len(data.dates)} codes={len(data.codes)} features={len(data.feature_names)} "
+          f"horizons={horizons} seeds={seeds} eligible/day={data.elig.sum(axis=1).mean():.0f}")
+
+    nn_score, nn_models, nn_folds, diag = walk_forward_ensemble(data, cfg, "mlp", horizons=horizons, seeds=seeds)
+    ridge_score, ridge_models, ridge_folds, _ = walk_forward_ensemble(
+        data, cfg, "ridge", horizons=horizons, seeds=[seeds[0]]
+    )
+    folds_df = pd.DataFrame(nn_folds + ridge_folds)
+
+    # 仅使用主 horizon（5 日）的种子平均作为单尺度消融对照
+    h0 = int(data.primary_horizon)
+    h0_models = [cross_section_pct_rank(sc) for k, sc in nn_models.items() if f"_h{h0}_" in k]
+    if h0_models:
+        h0_sum = sum(m.fillna(0.0) for m in h0_models)
+        h0_valid = sum(m.notna() for m in h0_models) > 0
+        nn_h0_score = (h0_sum / float(len(h0_models))).where(h0_valid, np.nan)
+    else:
+        nn_h0_score = nn_score
+
+    cache_pred = Path(cfg["data"]["cache_dir"]) / "nn"
+    cache_pred.mkdir(parents=True, exist_ok=True)
+    nn_score.to_parquet(cache_pred / "nn_score.parquet")
+    ridge_score.to_parquet(cache_pred / "ridge_score.parquet")
+    nn_h0_score.astype("float32").to_parquet(cache_pred / f"nn_h{h0}_score.parquet")
+
+    bt = cfg["backtest"]
+    eval_start, eval_end = bt["start_date"], bt["end_date"]
+    ic_rows = []
+    for name, sc in [("nn_ensemble", nn_score), (f"nn_h{h0}", nn_h0_score),
+                     ("ridge_ensemble", ridge_score), ("linear_composite", bundle.composite)]:
+        row = {"score": name}
+        row.update(_score_ic_summary(sc, data, eval_start, eval_end))
+        ic_rows.append(row)
+    ic_df = pd.DataFrame(ic_rows)
+
+    results = {}
+    ablation_rows = []
+    for name, sc in [("nn_ensemble", nn_score), (f"nn_h{h0}", nn_h0_score),
+                     ("ridge_ensemble", ridge_score), ("linear_composite", bundle.composite)]:
+        res = run_portfolio_backtest(sc, bundle.eligible, panels, ds, cfg)
+        results[name] = res
+        b300 = res.benchmark_metrics.get("sh000300", {})
+        ic_row = next(r for r in ic_rows if r["score"] == name)
+        ablation_rows.append({
+            "模型": name,
+            "RankIC(h)": _fmt_num(ic_row.get("rank_ic_mean"), 4),
+            "ICIR": _fmt_num(ic_row.get("icir"), 3),
+            "年化收益": _fmt_pct(res.metrics.get("annualized_return")),
+            "最大回撤": _fmt_pct(res.metrics.get("max_drawdown")),
+            "夏普": _fmt_num(res.metrics.get("sharpe"), 3),
+            "年换手": _fmt_num(res.metrics.get("annualized_turnover"), 2),
+            "超额vs300": _fmt_pct(b300.get("excess_annualized_return")),
+        })
+    ablation_df = pd.DataFrame(ablation_rows)
+    res = results["nn_ensemble"]
+    res.exposures.to_csv(out / "nn_exposures.csv", index=False, encoding="utf-8-sig")
+    res.equity.to_csv(out / "nn_equity.csv", encoding="utf-8-sig")
+    res.trades.to_csv(out / "nn_trades.csv", index=False, encoding="utf-8-sig")
+    res.holdings.to_csv(out / "nn_holdings.csv", index=False, encoding="utf-8-sig")
+    res.yearly.to_csv(out / "nn_yearly_returns.csv", encoding="utf-8-sig")
+    res.top_latest.to_csv(out / "nn_top_candidates.csv", index=False, encoding="utf-8-sig")
+    folds_df.to_csv(out / "nn_folds.csv", index=False, encoding="utf-8-sig")
+    ic_df.to_csv(out / "nn_ic_table.csv", index=False, encoding="utf-8-sig")
+    ablation_df.to_csv(out / "nn_ablation.csv", index=False, encoding="utf-8-sig")
+
+    # 成本敏感性：同一份样本外打分，只改变费率/滑点倍数
+    cost_rows = []
+    for mult in [0.0, 0.5, 1.0, 1.5, 2.0]:
+        cfg_c = copy.deepcopy(cfg)
+        pt = cfg_c.setdefault("portfolio", {})
+        for k in ("commission", "stamp_tax", "slippage"):
+            base = float(pt.get(k, cfg_c["backtest"].get(k, 0.0)))
+            pt[k] = base * mult
+        pt["min_commission"] = float(pt.get("min_commission", cfg_c["backtest"].get("min_commission", 5.0))) * mult
+        rc = run_portfolio_backtest(nn_score, bundle.eligible, panels, ds, cfg_c)
+        cost_rows.append({
+            "成本倍数": mult,
+            "年化收益": _fmt_pct(rc.metrics.get("annualized_return")),
+            "最大回撤": _fmt_pct(rc.metrics.get("max_drawdown")),
+            "夏普": _fmt_num(rc.metrics.get("sharpe"), 3),
+            "年换手": _fmt_num(rc.metrics.get("annualized_turnover"), 2),
+        })
+    cost_df = pd.DataFrame(cost_rows)
+    cost_df.to_csv(out / "nn_cost_sensitivity.csv", index=False, encoding="utf-8-sig")
+
+    names = dict(zip(ds.stock_list["code"], ds.stock_list["name"]))
+    holdings = res.holdings.copy()
+    if len(holdings):
+        holdings["name"] = holdings["code"].map(names).fillna("")
+    top_c = res.top_latest.copy()
+    if len(top_c):
+        top_c["name"] = top_c["code"].map(names).fillna("")
+
+    target = {"annualized_return": 0.08, "max_drawdown": -0.25}
+    achieved = {
+        "return": bool(np.isfinite(res.metrics.get("annualized_return")) and res.metrics["annualized_return"] > 0.08),
+        "drawdown": bool(np.isfinite(res.metrics.get("max_drawdown")) and res.metrics["max_drawdown"] > -0.25),
+    }
+    achieved["both"] = bool(achieved["return"] and achieved["drawdown"])
+
+    yearly_map = {str(k): float(v) for k, v in res.yearly["return"].items()}
+    from ashare_quant.data.investigation import investigation_stats
+
+    inv_stats = investigation_stats(
+        getattr(ds, "investigation_events", None), bundle.eligible.index,
+        list(bundle.eligible.columns), cfg["data"].get("universe", {}),
+    )
+    st_daily = getattr(ds, "st_daily", None)
+    universe_stats = {
+        "st_mode": ds.meta.get("st_mode"),
+        "st_ratio": float(st_daily.values.mean()) if st_daily is not None and st_daily.size else 0.0,
+        "st_stats": ds.meta.get("st_stats", {}),
+        "investigation": inv_stats,
+    }
+    summary = {
+        "metrics": res.metrics,
+        "benchmark_metrics": res.benchmark_metrics,
+        "params": res.params,
+        "yearly": yearly_map,
+        "target": target,
+        "achieved": achieved,
+        "nn_meta": data.meta,
+        "nn_diag": diag,
+        "nn_cfg": cfg.get("nn", {}),
+        "portfolio_cfg": {**cfg.get("portfolio", {}), "hidden": cfg.get("nn", {}).get("hidden", [128, 64])},
+        "universe_cfg": cfg["data"].get("universe", {}),
+        "universe_stats": universe_stats,
+        "tuning_notes": cfg.get("nn", {}).get("tuning_notes", ""),
+        "risks": cfg.get("nn", {}).get("risks", ""),
+        "result_analysis": _build_result_analysis(res, ic_rows, ablation_rows, yearly_map),
+        "validation_notes": cfg.get("nn", {}).get("validation_notes", ""),
+        "folds": nn_folds + ridge_folds,
+        "ic": ic_rows,
+        "ablation": ablation_rows,
+        "cost_sensitivity": cost_rows,
+        "meta": {k: v for k, v in ds.meta.items() if k != "failures"},
+    }
+    (out / "nn_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    ds_md = None
+    ds_doc = Path("docs/data_sources.md")
+    if ds_doc.exists():
+        ds_md = ds_doc.read_text(encoding="utf-8")
+    md = render_nn_report_markdown(
+        summary, folds_df, ablation_df, ic_df,
+        holdings=holdings if len(holdings) else None,
+        top_candidates=top_c if len(top_c) else None,
+        data_sources_md=ds_md,
+        cost_df=cost_df,
+    )
+    (out / "nn_report.md").write_text(md, encoding="utf-8")
+    (out / "nn_report.html").write_text(md_to_html(md, "神经网络选股模型报告"), encoding="utf-8")
+    m = res.metrics
+    print(f"NN 回测完成: 年化 {m.get('annualized_return', 0)*100:.2f}% | 回撤 {m.get('max_drawdown', 0)*100:.2f}% | "
+          f"夏普 {m.get('sharpe', 0):.2f} | 换手 {m.get('annualized_turnover', 0):.1f}x | 报告 {out / 'nn_report.md'}")
+
+
+def _fmt_pct(v) -> str:
+    try:
+        f = float(v)
+        if f != f:
+            return "—"
+        return f"{f * 100:.2f}%"
+    except Exception:  # noqa: BLE001
+        return "—"
+
+
+def _fmt_num(v, d=3) -> str:
+    try:
+        f = float(v)
+        if f != f:
+            return "—"
+        return f"{f:.{d}f}"
+    except Exception:  # noqa: BLE001
+        return "—"
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="A 股多因子量化选股模型")
     sub = p.add_subparsers(dest="command", required=True)
 
-    for name in ["factor", "backtest", "report", "fetch", "pipeline"]:
+    for name in ["factor", "backtest", "report", "fetch", "pipeline", "nn", "fetch-investigation"]:
         sp = sub.add_parser(name)
         sp.add_argument("--config", default="configs/default.yaml")
         sp.add_argument("--source", default=None, help="akshare | synthetic")
-        if name != "fetch":
+        if name not in ("fetch", "fetch-investigation"):
             sp.add_argument("--out", default="reports")
         if name in ("factor", "backtest", "pipeline"):
             sp.add_argument("--top-n", type=int, default=None)
-        if name == "fetch":
+        if name in ("fetch", "fetch-investigation"):
             sp.add_argument("--refresh", action="store_true")
         if name == "report":
             sp.add_argument("--force", action="store_true")
@@ -391,7 +655,8 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
     {"fetch": cmd_fetch, "factor": cmd_factor, "backtest": cmd_backtest,
-     "report": cmd_report, "pipeline": cmd_pipeline}[args.command](args)
+     "report": cmd_report, "pipeline": cmd_pipeline, "nn": cmd_nn,
+     "fetch-investigation": cmd_fetch_investigation}[args.command](args)
 
 
 if __name__ == "__main__":

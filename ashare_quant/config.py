@@ -40,6 +40,13 @@ DEFAULTS: dict[str, Any] = {
             "min_list_days": 60,
             "min_avg_amount": 20_000_000.0,
             "min_price": 1.0,
+            "st_all_codes": True,
+            "main_board_only": False,
+            "main_board_include_002": True,
+            "exclude_investigation": False,
+            "investigation_cooldown_months": 24,
+            "exclude_penalty": False,
+            "penalty_cooldown_months": 12,
         },
     },
     "backtest": {
