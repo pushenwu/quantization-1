@@ -1,0 +1,58 @@
+# A 股多因子模型配置（线上数据源：akshare 主源 + baostock 行业分类兜底）
+data:
+  source: akshare            # akshare | synthetic
+  start_date: "2022-09-01"   # 含预热期：比回测起点多留 >1 年
+  end_date: "2026-12-25"
+  adjust: qfq                # 回测统一使用前复权价格
+  cache_dir: data/cache
+  workers: 8
+  bar_source: auto       # auto: 东财主源失败自动降级到新浪/腾讯
+  max_retries: 3
+  retry_wait: 1.5
+  benchmark: sh000300        # 沪深300
+  benchmark2: sh000905       # 中证500
+  ths_industry: true
+  ths_concepts: ["人工智能", "芯片概念", "新能源汽车", "机器人概念", "低空经济", "算力租赁", "光伏概念", "军工", "创新药", "数据要素"]
+  universe:
+    exclude_st: true
+    exclude_bj: true
+    min_list_days: 60
+    min_avg_amount: 20000000.0
+    min_price: 1.0
+
+backtest:
+  start_date: "2023-12-25"   # 近 3 年回测起点（以最新交易日 2026-12-25 往前推 3 个自然年）
+  end_date: "2026-12-25"
+  warmup_start: "2022-12-01" # 因子滚动/标准化预热期（不计入净值）
+  top_n: 30
+  rebalance_days: 5          # 每 5 个交易日调仓
+  initial_capital: 1000000.0
+  commission: 0.00025        # 双边佣金 万2.5
+  stamp_tax: 0.0005          # 卖出印花税 万5
+  slippage: 0.001            # 单边滑点 千1
+  limit_buffer: 0.005        # 涨跌停判定容差
+
+factors:
+  event:
+    half_life_days: 10
+    earnings_lookback_days: 90
+  weights:
+    event_score: 0.2
+    vol_20: -0.05
+    vol_anomaly: -0.05
+    atr_ratio_14: -0.05
+    max_drawdown_60: 0.05
+    downside_vol_20: -0.05
+    speed_5: -0.1
+    speed_accel: -0.08
+    close_pos_5: -0.07
+    intraday_strength_5: -0.05
+    ind_mom_20: -0.08
+    rel_strength_20: -0.12
+    ind_amount_growth: -0.05
+  families:
+    event: ["event_score"]
+    volatility: ["vol_20", "vol_anomaly", "atr_ratio_14", "max_drawdown_60", "downside_vol_20"]
+    speed: ["speed_5", "speed_accel", "close_pos_5", "intraday_strength_5"]
+    sector: ["ind_mom_20", "rel_strength_20", "ind_amount_growth"]
+  ic_forward_days: 5

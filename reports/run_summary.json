@@ -1,0 +1,113 @@
+{
+  "metrics": {
+    "total_return": 0.15398860774945033,
+    "annualized_return": 0.05089883968842557,
+    "annualized_volatility": 0.3017935742053375,
+    "sharpe": 0.31394053586645293,
+    "max_drawdown": -0.38259892514477234,
+    "calmar": 0.133034455518049,
+    "daily_win_rate": 0.5082417582417582,
+    "n_days": 728,
+    "annualized_turnover": 83.783938813175,
+    "n_trades": 7837,
+    "trade_win_rate": 0.46879150066401065
+  },
+  "benchmark_metrics": {
+    "sh000300": {
+      "total_return": 0.16591460188662954,
+      "annualized_return": 0.05465081272810335,
+      "annualized_volatility": 0.18440628733782444,
+      "sharpe": 0.3800745577349817,
+      "max_drawdown": -0.229545554264735,
+      "calmar": 0.2380826450904579,
+      "daily_win_rate": 0.5082417582417582,
+      "n_days": 728,
+      "excess_annualized_return": -0.0037519730396777806,
+      "information_ratio": 0.11676248865028543
+    },
+    "sh000905": {
+      "total_return": 0.18858443665780866,
+      "annualized_return": 0.06171428698441117,
+      "annualized_volatility": 0.26602561063427416,
+      "sharpe": 0.3572732696182027,
+      "max_drawdown": -0.35078175769171027,
+      "calmar": 0.17593357017912456,
+      "daily_win_rate": 0.5,
+      "n_days": 728,
+      "excess_annualized_return": -0.010815447295985603,
+      "information_ratio": -0.0016765915267243775
+    },
+    "sh000852": {
+      "total_return": 0.03395385344418478,
+      "annualized_return": 0.011641264015085806,
+      "annualized_volatility": 0.2941727419064629,
+      "sharpe": 0.18634823834396622,
+      "max_drawdown": -0.38229348015794196,
+      "calmar": 0.03045111836664412,
+      "daily_win_rate": 0.5315934065934066,
+      "n_days": 728,
+      "excess_annualized_return": 0.03925757567333976,
+      "information_ratio": 0.24846489584201234
+    }
+  },
+  "params": {
+    "start_date": "2023-12-25",
+    "end_date": "2026-12-25",
+    "warmup_start": "2022-12-01",
+    "warmup_end": "2023-12-22",
+    "top_n": 30,
+    "rebalance_days": 5,
+    "commission": 0.00025,
+    "stamp_tax": 0.0005,
+    "slippage": 0.001,
+    "initial_capital": 1000000.0,
+    "execution": "T 日收盘算信号，T+1 开盘成交",
+    "price_adjust": "qfq",
+    "n_days": 728,
+    "n_signals": 146,
+    "universe_size_mean": 4736.372252747253,
+    "latest_signal_date": "2026-12-25",
+    "weights": {
+      "event_score": 0.2,
+      "vol_20": -0.05,
+      "vol_anomaly": -0.05,
+      "atr_ratio_14": -0.05,
+      "max_drawdown_60": 0.05,
+      "downside_vol_20": -0.05,
+      "speed_5": -0.1,
+      "speed_accel": -0.08,
+      "close_pos_5": -0.07,
+      "intraday_strength_5": -0.05,
+      "ind_mom_20": -0.08,
+      "rel_strength_20": -0.12,
+      "ind_amount_growth": -0.05
+    }
+  },
+  "yearly": {
+    "2023": 0.019027059059673945,
+    "2024": 0.1857582466344121,
+    "2025": 0.2886951318679467,
+    "2026": -0.2589125419771784
+  },
+  "meta": {
+    "source": "akshare",
+    "adjust": "qfq",
+    "start": "2022-09-01",
+    "end": "2026-12-25",
+    "n_stocks_fetched": 5032,
+    "n_failures": 0,
+    "failures": [],
+    "events_rows": 128777,
+    "industry_rows": 5567,
+    "n_bars": 5047326,
+    "backtest_date": "2026-12-25"
+  },
+  "breadth_snapshot": {
+    "advance": 683.0,
+    "decline": 4294.0,
+    "advance_ratio": 0.1372312605381012,
+    "limit_up": 25.0,
+    "limit_up_ratio": 0.004969190806150436,
+    "total_amount": 1217236041728.0
+  }
+}

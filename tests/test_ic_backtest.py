@@ -1,0 +1,74 @@
+import numpy as np
+import pandas as pd
+
+from ashare_quant.config import load_config
+from ashare_quant.factors.registry import compute_factors
+from ashare_quant.model.backtest import limit_thresholds, run_backtest
+from ashare_quant.model.ic import factor_ic, ic_summary, quintile_returns, quintile_summary
+from ashare_quant.synth import make_synthetic_dataset
+
+
+def _cfg():
+    cfg = load_config(None)
+    cfg["data"]["source"] = "synthetic"
+    cfg["data"]["end_date"] = "2026-12-26"
+    cfg["backtest"]["start_date"] = "2025-10-01"
+    cfg["backtest"]["warmup_start"] = "2025-01-01"
+    cfg["backtest"]["top_n"] = 10
+    cfg["backtest"]["rebalance_days"] = 5
+    return cfg
+
+
+def test_ic_and_quintile_on_synthetic():
+    cfg = _cfg()
+    ds = make_synthetic_dataset(cfg)
+    bundle = compute_factors(cfg, ds, keep_panels=True)
+    close = bundle.panels["close"]
+    ic = factor_ic(bundle.factors["event_score"], close, bundle.eligible, horizon=5)
+    s = ic_summary(ic)
+    assert s["n_days"] > 20
+    q = quintile_returns(bundle.factors["speed_5"], close, bundle.eligible, horizon=5)
+    qs = quintile_summary(q, horizon=5)
+    assert "long_short_mean" in qs and np.isfinite(qs["long_short_mean"])
+
+
+def test_limit_thresholds():
+    lim = limit_thresholds(pd.Index(["600000", "300001", "688001", "920001", "000001"]), st_codes={"000001"})
+    assert lim["600000"] == 10.0
+    assert lim["300001"] == 20.0
+    assert lim["688001"] == 20.0
+    assert lim["920001"] == 30.0
+    assert lim["000001"] == 5.0
+
+
+def test_backtest_runs_and_is_t_plus_1():
+    cfg = _cfg()
+    ds = make_synthetic_dataset(cfg)
+    bundle = compute_factors(cfg, ds, keep_panels=True)
+    res = run_backtest(bundle.composite, bundle.eligible, bundle.panels, ds, cfg)
+    assert len(res.equity) > 50
+    assert res.metrics["n_trades"] >= 0
+    p = res.params
+    assert p["start_date"] >= cfg["backtest"]["start_date"]
+    # 预热期不得进入净值
+    assert res.equity.index[0] >= pd.Timestamp(cfg["backtest"]["start_date"])
+    # 首笔交易日在首个信号日之后（T+1）
+    if len(res.trades):
+        first_signal_day = res.equity.index[0]
+        assert pd.Timestamp(res.trades["date"].iloc[0]) > first_signal_day
+    # 交易成本必须为正
+    if len(res.trades):
+        assert (res.trades["fee"] > 0).all()
+
+
+def test_backtest_costs_reduce_returns():
+    cfg = _cfg()
+    ds = make_synthetic_dataset(cfg)
+    bundle = compute_factors(cfg, ds, keep_panels=True)
+    r1 = run_backtest(bundle.composite, bundle.eligible, bundle.panels, ds, cfg)
+    cfg2 = _cfg()
+    cfg2["backtest"]["commission"] = 0.0
+    cfg2["backtest"]["stamp_tax"] = 0.0
+    cfg2["backtest"]["slippage"] = 0.0
+    r2 = run_backtest(bundle.composite, bundle.eligible, bundle.panels, ds, cfg2)
+    assert r2.equity.iloc[-1] >= r1.equity.iloc[-1] - 1e-6
