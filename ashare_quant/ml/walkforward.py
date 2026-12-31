@@ -74,7 +74,7 @@ def daily_rank_ic(pred: np.ndarray, y: np.ndarray, date_ids: np.ndarray) -> floa
     return float(np.mean(ics)) if ics else np.nan
 
 
-def make_folds(data: NNData, cfg: dict[str, Any]) -> list[Fold]:
+def make_folds(data: NNData, cfg: dict[str, Any], horizon: int | None = None) -> list[Fold]:
     nn_cfg = cfg.get("nn", {})
     bt = cfg["backtest"]
     bt_start = pd.Timestamp(bt["start_date"])
@@ -82,12 +82,14 @@ def make_folds(data: NNData, cfg: dict[str, Any]) -> list[Fold]:
     retrain_months = int(nn_cfg.get("retrain_months", 3))
     val_frac = float(nn_cfg.get("val_frac", 0.15))
     window_months = int(nn_cfg.get("train_window_months", 0))  # 0 = 扩展窗口
+    h = int(horizon if horizon is not None else data.primary_horizon)
     dates = data.dates
-    label_end = data.label_end_idx
+    label_end = data.label_end_idxs[h]
+    y_h = data.ys[h]
     label_end_dates = np.array(
         [dates[i] if i >= 0 else pd.NaT for i in label_end], dtype=object
     )
-    has_label = (label_end >= 0) & np.isfinite(data.y).any(axis=1)
+    has_label = (label_end >= 0) & np.isfinite(y_h).any(axis=1)
 
     fold_bounds = []
     cur = bt_start
@@ -129,16 +131,18 @@ def make_folds(data: NNData, cfg: dict[str, Any]) -> list[Fold]:
     return folds
 
 
-def pack_samples(data: NNData, date_idx: np.ndarray, require_label: bool = True):
+def pack_samples(data: NNData, date_idx: np.ndarray, require_label: bool = True, horizon: int | None = None):
+    h = int(horizon if horizon is not None else data.primary_horizon)
+    y_h = data.ys[h]
     xs, ys, d_ids = [], [], []
     for t in date_idx:
         m = data.elig[t]
         if require_label:
-            m = m & np.isfinite(data.y[t])
+            m = m & np.isfinite(y_h[t])
         if m.sum() < 30:
             continue
         xs.append(data.X[t][m])
-        ys.append(data.y[t][m])
+        ys.append(y_h[t][m])
         d_ids.append(np.full(int(m.sum()), t, dtype=np.int32))
     if not xs:
         return (
@@ -321,20 +325,23 @@ def walk_forward_predict(
     data: NNData,
     cfg: dict[str, Any],
     model_kind: str = "mlp",
+    horizon: int | None = None,
+    seed: int | None = None,
 ) -> tuple[pd.DataFrame, list[dict], dict]:
     """对每个 fold 训练并预测测试期，返回 date × code 打分面板、fold 记录与诊断。"""
     nn_cfg = cfg.get("nn", {})
-    folds = make_folds(data, cfg)
+    h = int(horizon if horizon is not None else data.primary_horizon)
+    folds = make_folds(data, cfg, horizon=h)
     T, N = len(data.dates), len(data.codes)
     score = np.full((T, N), np.nan, dtype="float32")
     fold_records: list[dict] = []
     used_torch = _torch_available()
-    seed = int(nn_cfg.get("seed", 42))
+    seed = int(seed if seed is not None else nn_cfg.get("seed", 42))
     max_train_samples = int(nn_cfg.get("max_train_samples", 800_000))
 
     for fold in folds:
-        X_fit, y_fit, d_fit = pack_samples(data, fold.fit_idx)
-        X_val, y_val, d_val = pack_samples(data, fold.val_idx)
+        X_fit, y_fit, d_fit = pack_samples(data, fold.fit_idx, horizon=h)
+        X_val, y_val, d_val = pack_samples(data, fold.val_idx, horizon=h)
         if len(X_fit) < 500 or len(X_val) < 100:
             logger.warning("fold %d 样本不足，跳过", fold.fold_id)
             continue
@@ -382,6 +389,8 @@ def walk_forward_predict(
         rec = {
             "fold_id": fold.fold_id,
             "model": model_kind,
+            "horizon": h,
+            "seed": seed,
             "test_start": fold.test_start.strftime("%Y-%m-%d"),
             "test_end": fold.test_end.strftime("%Y-%m-%d"),
             "n_fit_dates": int(len(fold.fit_idx)),
@@ -402,8 +411,8 @@ def walk_forward_predict(
         }
         fold_records.append(rec)
         logger.info(
-            "fold %d [%s ~ %s) %s: fit %d 日(末标签 %s) / val %d 日 / best_epoch=%s val_IC=%.4f",
-            fold.fold_id, rec["test_start"], rec["test_end"], model_kind,
+            "fold %d [%s ~ %s) %s h=%d seed=%d: fit %d 日(末标签 %s) / val %d 日 / best_epoch=%s val_IC=%.4f",
+            fold.fold_id, rec["test_start"], rec["test_end"], model_kind, h, seed,
             rec["n_fit_dates"], rec["fit_max_label_end"], rec["n_val_dates"],
             rec["best_epoch"], rec["val_rank_ic"] if np.isfinite(rec["val_rank_ic"]) else np.nan,
         )
@@ -411,7 +420,54 @@ def walk_forward_predict(
     score_df = pd.DataFrame(score, index=data.dates, columns=data.codes)
     diagnostics = {
         "model": model_kind,
+        "horizon": h,
+        "seed": seed,
         "torch_used": bool(used_torch and model_kind == "mlp"),
         "n_folds": len(fold_records),
     }
     return score_df, fold_records, diagnostics
+
+
+def cross_section_pct_rank(score: pd.DataFrame) -> pd.DataFrame:
+    """把打分逐日横截面化为 (0, 1) 分位（不跨日、不用未来数据），用于多模型集成与平均。"""
+    return score.rank(axis=1, pct=True)
+
+
+def walk_forward_ensemble(
+    data: NNData,
+    cfg: dict[str, Any],
+    model_kind: str = "mlp",
+    horizons: list[int] | None = None,
+    seeds: list[int] | None = None,
+) -> tuple[pd.DataFrame, dict[str, pd.DataFrame], list[dict], dict]:
+    """多尺度标签 × 多随机种子集成：每个模型输出逐日横截面分位，等权平均。"""
+    nn_cfg = cfg.get("nn", {})
+    horizons = list(horizons if horizons is not None else nn_cfg.get("label_horizons", [data.primary_horizon]))
+    if seeds is None:
+        if model_kind == "mlp":
+            seeds = list(nn_cfg.get("seeds", [int(nn_cfg.get("seed", 42))]))
+        else:
+            seeds = [int(nn_cfg.get("seed", 42))]
+    per_model: dict[str, pd.DataFrame] = {}
+    records: list[dict] = []
+    diags: list[dict] = []
+    for h in horizons:
+        for s in seeds:
+            key = f"{model_kind}_h{h}_s{s}"
+            logger.info("ensemble 训练 %s", key)
+            sc, folds, diag = walk_forward_predict(data, cfg, model_kind=model_kind, horizon=h, seed=s)
+            per_model[key] = sc
+            records += folds
+            diags.append(diag)
+    ranked = [cross_section_pct_rank(sc) for sc in per_model.values()]
+    ens = sum(r.fillna(0.0) for r in ranked) / float(len(ranked))
+    ens = ens.where(np.isfinite(next(iter(per_model.values()))))
+    diag = {
+        "model": model_kind,
+        "horizons": horizons,
+        "seeds": seeds,
+        "n_models": len(per_model),
+        "torch_used": bool(any(d["torch_used"] for d in diags)),
+        "n_folds": int(len(records) / max(len(per_model), 1)),
+    }
+    return ens.astype("float32"), per_model, records, diag

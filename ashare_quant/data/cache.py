@@ -231,14 +231,33 @@ class AkshareSource:
         code = normalize_code(code)
         adj = {"qfq": "qfq", "hfq": "hfq", "none": "", "": ""}.get(adjust, adjust)
         path = self.cache_dir / "bars" / (adj or "raw") / f"{code}.parquet"
+        if not refresh and path.with_suffix(".empty").exists():
+            return pd.DataFrame(columns=BAR_COLUMNS)
         if not refresh:
             cached = _read_table(path)
             if cached is not None and len(cached):
                 cached["date"] = cached["date"].astype(str)
                 lo, hi = cached["date"].min(), cached["date"].max()
-                # 缓存必须严格覆盖所请求区间（end 应为交易日），否则重新拉取并合并
-                end_ok = hi >= end
-                start_ok = lo <= start
+                # 缓存覆盖判断：优先读取 sidecar coverage（记录了当初请求的区间，适配上市晚于起点的股票）；
+                # 无 sidecar 时退回按实际首末日期严格覆盖。
+                meta_path = path.with_suffix(".meta.json")
+                has_meta = False
+                cov_start, cov_end = lo, hi
+                if meta_path.exists():
+                    try:
+                        import json as _json
+                        m = _json.loads(meta_path.read_text(encoding="utf-8"))
+                        cov_start = str(m.get("start", lo))
+                        cov_end = str(m.get("end", hi))
+                        has_meta = True
+                    except Exception:  # noqa: BLE001
+                        has_meta = False
+                if has_meta:
+                    end_ok = cov_end >= end
+                    start_ok = cov_start <= start
+                else:
+                    end_ok = hi >= end
+                    start_ok = lo <= start
                 if start_ok and end_ok:
                     m = cached[(cached["date"] >= start) & (cached["date"] <= end)]
                     return m.reset_index(drop=True)
@@ -276,6 +295,17 @@ class AkshareSource:
             merged = merged.drop_duplicates(subset=["date"], keep="last").sort_values("date")
             out = merged
         _write_table(out, path)
+        try:
+            import json as _json
+            meta_path = path.with_suffix(".meta.json")
+            old_m = {}
+            if meta_path.exists():
+                old_m = _json.loads(meta_path.read_text(encoding="utf-8"))
+            old_start = str(old_m.get("start", start))
+            old_end = str(old_m.get("end", end))
+            meta_path.write_text(_json.dumps({"start": min(old_start, start), "end": max(old_end, end)}), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
         return out[(out["date"] >= start) & (out["date"] <= end)].reset_index(drop=True)
 
     def fetch_all_bars(

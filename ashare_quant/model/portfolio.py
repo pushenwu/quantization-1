@@ -90,6 +90,8 @@ def run_portfolio_backtest(
     top_n = int(pf.get("top_n", 60))
     rebal = int(pf.get("rebalance_days", 15))
     buffer_ratio = float(pf.get("buffer_ratio", 1.5))
+    max_ind_w = float(pf.get("max_industry_weight", 1.0))
+    max_per_ind = top_n if max_ind_w >= 1.0 else max(1, int(np.floor(top_n * max_ind_w)))
     commission = float(pf.get("commission", cfg["backtest"].get("commission", 0.00025)))
     stamp = float(pf.get("stamp_tax", cfg["backtest"].get("stamp_tax", 0.0005)))
     slippage = float(pf.get("slippage", cfg["backtest"].get("slippage", 0.001)))
@@ -99,7 +101,10 @@ def run_portfolio_backtest(
     tf = pf.get("trend_filter", {}) or {}
     index_close = None
     if tf.get("enabled", False):
-        index_close = _index_series(dataset, str(tf.get("index", "sh000300")), dates)
+        idx_sym = str(tf.get("index", "sh000300"))
+        index_close = _index_series(dataset, idx_sym, dates)
+        if index_close is None or index_close.notna().sum() < 2:
+            raise ValueError(f"趋势过滤已启用但指数 {idx_sym} 不可用，拒绝静默关闭风控")
     trend_exp = compute_exposure_series(dates, index_close, pf).values
 
     vt = pf.get("vol_target", {}) or {}
@@ -111,6 +116,11 @@ def run_portfolio_backtest(
     min_exposure = float(pf.get("min_exposure", 0.2))
     max_exposure = float(pf.get("max_exposure", 1.0))
 
+    ind_series = None
+    if getattr(dataset, "industry_map", None) is not None and len(dataset.industry_map):
+        ind_series = dataset.industry_map.drop_duplicates("code").set_index("code")["industry"].astype(str)
+        ind_series = ind_series.reindex(codes).fillna("未分类")
+    ind_of = ind_series.to_dict() if ind_series is not None else {}
     code_pos = {c: i for i, c in enumerate(codes)}
     delist_idx = np.full(len(codes), len(dates) + 1, dtype=int)
     basic = getattr(dataset, "stock_basic", None)
@@ -179,20 +189,28 @@ def run_portfolio_backtest(
         rank_of = {codes[j]: r for r, j in enumerate(order)}
         keep_limit = int(round(top_n * buffer_ratio))
         chosen: list[str] = []
-        # 1) 已有持仓中仍在缓冲排名内且可交易的继续保留
-        for c in shares.keys():
-            if c in rank_of and rank_of[c] < keep_limit:
-                chosen.append(c)
-        if len(chosen) > top_n:
-            chosen = sorted(chosen, key=lambda c: rank_of[c])[:top_n]
-        # 2) 用排名最靠前的新候选补足
+        ind_count: dict[str, int] = {}
+
+        def _add(c: str) -> bool:
+            ind = ind_of.get(c, "未分类")
+            if ind_count.get(ind, 0) >= max_per_ind:
+                return False
+            chosen.append(c)
+            ind_count[ind] = ind_count.get(ind, 0) + 1
+            return True
+
+        # 1) 已有持仓中仍在缓冲排名内且可交易的继续保留（受行业权重上限约束）
+        for c in sorted([c for c in shares.keys() if c in rank_of and rank_of[c] < keep_limit], key=lambda x: rank_of[x]):
+            if len(chosen) >= top_n:
+                break
+            _add(c)
+        # 2) 用排名最靠前的新候选补足（受行业权重上限约束）
         chosen_set = set(chosen)
         for j in order:
             if len(chosen) >= top_n:
                 break
             c = codes[j]
-            if c not in chosen_set:
-                chosen.append(c)
+            if c not in chosen_set and _add(c):
                 chosen_set.add(c)
         e, _ = _exposure_at(i)
         return chosen, e
@@ -221,21 +239,28 @@ def run_portfolio_backtest(
                     realized_pnls.append((sell_px - basis) * qty - fee)
                     turnover_sum += gross
                     _record_trade(day_str, c, "SELL", sell_px, qty, fee, "rebalance")
-                # 2) 超配持仓减仓回目标权重
+                # 2) 超配持仓减仓回目标权重（目标仓位为 0 时清空；未卖出成功的非目标持仓占用敞度预算）
                 est_equity = cash + sum(shares[c] * _open_val(i, code_pos[c]) for c in shares)
-                per_name = est_equity * exposure / n_target if n_target else 0.0
+                non_target_val = sum(
+                    shares[c] * _open_val(i, code_pos[c]) for c in shares if c not in tset
+                )
+                invest_budget = max(exposure * est_equity - non_target_val, 0.0)
+                per_name = invest_budget / n_target if n_target else 0.0
                 for c in targets:
-                    if c not in shares or per_name <= 0:
+                    if c not in shares:
                         continue
                     j = code_pos[c]
                     if not _can_sell(i, j):
                         continue
                     cur_val = shares[c] * float(open_[i, j])
-                    if cur_val <= per_name * 1.02:
+                    if per_name > 0 and cur_val <= per_name * 1.02:
                         continue
                     sell_px = float(open_[i, j]) * (1.0 - slippage)
-                    qty = int(np.floor((cur_val - per_name) / sell_px / 100.0)) * 100
-                    qty = min(qty, shares[c])
+                    if per_name <= 0:
+                        qty = shares[c]
+                    else:
+                        qty = int(np.floor((cur_val - per_name) / sell_px / 100.0)) * 100
+                        qty = min(qty, shares[c])
                     if qty <= 0:
                         continue
                     gross = qty * sell_px
@@ -249,9 +274,13 @@ def run_portfolio_backtest(
                         cost_basis.pop(c, None)
                     turnover_sum += gross
                     _record_trade(day_str, c, "SELL", sell_px, qty, fee, "rebalance_trim")
-                # 3) 买入低配目标
+                # 3) 买入低配目标（同样扣除未卖出成功的非目标持仓占用）
                 est_equity = cash + sum(shares[c] * _open_val(i, code_pos[c]) for c in shares)
-                per_name = est_equity * exposure / n_target if n_target else 0.0
+                non_target_val = sum(
+                    shares[c] * _open_val(i, code_pos[c]) for c in shares if c not in tset
+                )
+                invest_budget = max(exposure * est_equity - non_target_val, 0.0)
+                per_name = invest_budget / n_target if n_target else 0.0
                 for c in targets:
                     j = code_pos[c]
                     if not _can_buy(i, j):

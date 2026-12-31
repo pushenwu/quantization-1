@@ -238,3 +238,112 @@ def test_portfolio_buffer_reduces_turnover(bundle_and_ds):
     cfg2 = {**cfg1, "portfolio": {**cfg1["portfolio"], "buffer_ratio": 2.0}}
     r2 = run_portfolio_backtest(score, bundle.eligible, bundle.panels, ds, cfg2)
     assert r2.metrics["annualized_turnover"] <= r1.metrics["annualized_turnover"] + 1e-6
+
+
+def test_investigation_cache_coverage(tmp_path):
+    from ashare_quant.data.investigation import investigation_cache_covered
+
+    inv = tmp_path / "investigation"
+    inv.mkdir(parents=True)
+    assert not investigation_cache_covered(tmp_path, "2015-06-01", "2026-12-25")
+    (inv / "events.meta.json").write_text('{"coverage": "2015-06-01_2026-12-25"}', encoding="utf-8")
+    assert investigation_cache_covered(tmp_path, "2016-01-01", "2025-12-31")
+    assert not investigation_cache_covered(tmp_path, "2015-01-01", "2026-12-25")
+
+
+def test_blacklist_event_before_window_still_blocks_early_dates():
+    dates = pd.bdate_range("2023-12-25", "2024-03-01")
+    ann = pd.Timestamp("2022-01-15")
+    events = pd.DataFrame({
+        "date": [ann], "code": ["600000"], "name": ["a"], "title": ["立案告知书"],
+        "category": ["立案"], "url": [""], "event_type": ["investigation"],
+    })
+    mask = build_blacklist_mask(events, dates, ["600000"], cooldown_months=24)
+    # 公告日 2022-01-15 的 24 个月冷却期覆盖 2023-12-25 起的前段（到 2024-01-15），之后解除
+    assert mask.iloc[0, 0], "数据起点前公告且仍在冷却期内应被剔除"
+    i_end = int(np.searchsorted(dates.values, np.datetime64(pd.Timestamp("2024-01-16"))))
+    assert not mask.iloc[i_end:, 0].any()
+
+
+def test_multi_horizon_features_and_labels(bundle_and_ds):
+    cfg, ds, bundle = bundle_and_ds
+    cfg2 = {**cfg, "nn": {**cfg["nn"], "label_horizons": [5, 10, 20], "add_rank_features": True, "add_market_features": True}}
+    data = build_nn_data(bundle, ds, bundle.panels, cfg2)
+    assert set(data.ys.keys()) == {5, 10, 20}
+    assert data.meta["n_features"] == len(data.feature_names)
+    assert any(n.startswith("rank_") for n in data.feature_names)
+    assert any(n.startswith("mkt_") for n in data.feature_names)
+    # 不同 horizon 的标签可得日不同，且都在数据末端之前
+    for h in (5, 10, 20):
+        le = data.label_end_idxs[h]
+        valid = le[le >= 0]
+        assert len(valid) > 10 and valid.max() < len(data.dates)
+        assert (le[le >= 0] == np.arange(len(le))[le >= 0] + h + 1).all()
+
+
+def test_portfolio_missing_trend_index_raises(bundle_and_ds):
+    cfg, ds, bundle = bundle_and_ds
+    cfg2 = {**cfg, "portfolio": {**cfg["portfolio"], "trend_filter": {"enabled": True, "index": "sh999999", "ma_window": 20, "bear_exposure": 0.5}}}
+    with pytest.raises(ValueError):
+        run_portfolio_backtest(bundle.composite, bundle.eligible, bundle.panels, ds, cfg2)
+
+
+def test_portfolio_zero_exposure_holds_cash(bundle_and_ds):
+    cfg, ds, bundle = bundle_and_ds
+    dates = bundle.panels["close"].index
+    # 构造一路下跌的指数，使 close < MA 恒成立
+    idx = pd.Series(np.linspace(1000, 500, len(dates)), index=dates, name="close")
+    ds2 = make_synthetic_dataset(cfg)
+    ds2.indices = {"sh000300": pd.DataFrame({"date": dates.strftime("%Y-%m-%d"), "close": idx.values})}
+    cfg2 = {**cfg, "portfolio": {**cfg["portfolio"],
+                                 "min_exposure": 0.0,
+                                 "trend_filter": {"enabled": True, "index": "sh000300", "ma_window": 20, "bear_exposure": 0.0},
+                                 "vol_target": {"enabled": False}}}
+    res = run_portfolio_backtest(bundle.composite, bundle.eligible, bundle.panels, ds2, cfg2)
+    assert not len(res.holdings), "零目标仓位时不应保留持仓"
+    assert float(res.equity.iloc[-1]) == pytest.approx(float(cfg2["portfolio"]["initial_capital"]), rel=1e-6)
+
+
+def test_st_event_title_classification():
+    from ashare_quant.data.st_events import classify_st_title
+
+    assert classify_st_title("八菱科技：关于公司股票被实行其他风险警示的公告") == "impl"
+    assert classify_st_title("*ST藏格：关于公司股票撤销退市风险警示的公告") == "remove"
+    assert classify_st_title("*ST荣华：关于撤销公司股票退市风险警示并实施其他风险警示的公告") == "impl"
+    assert classify_st_title("ST凯利：关于申请撤销其他风险警示的进展公告") == "other"
+    assert classify_st_title("关于公司股票可能被实施退市风险警示的风险提示公告") == "other"
+
+
+def test_investigation_scope_and_mask():
+    from ashare_quant.data.investigation import classify_scope
+
+    assert classify_scope("关于公司收到中国证监会立案告知书的公告") == "issuer"
+    assert classify_scope("关于公司控股股东收到中国证监会立案告知书的公告") == "related"
+    assert classify_scope("关于公司及实际控制人收到中国证监会立案告知书的公告") == "issuer"
+    assert classify_scope("关于子公司收到行政处罚决定书的公告") == "related"
+
+    dates = pd.bdate_range("2024-01-01", "2024-06-30")
+    events = pd.DataFrame({
+        "date": [pd.Timestamp("2024-02-01")],
+        "code": ["600000"], "name": ["x"], "title": ["关于公司控股股东收到中国证监会立案告知书的公告"],
+        "category": ["立案"], "url": [""], "event_type": ["investigation"], "scope": ["related"],
+    })
+    m1 = build_blacklist_mask(events, dates, ["600000"], cooldown_months=24)
+    assert not m1.values.any(), "默认只剔除上市公司本体"
+    m2 = build_blacklist_mask(events, dates, ["600000"], cooldown_months=24, include_related=True)
+    assert m2.values.any()
+
+
+def test_load_cached_st_panel_only_nonempty(tmp_path):
+    from ashare_quant.data.pit import load_cached_st_panel
+
+    st = tmp_path / "st"
+    st.mkdir()
+    pd.DataFrame({"date": ["2024-01-02", "2024-01-03"], "code": ["600000"] * 2,
+                  "is_st": [False, True], "tradestatus": [1, 1]}).to_parquet(st / "600000.parquet", index=False)
+    pd.DataFrame(columns=["date", "code", "is_st", "tradestatus"]).to_parquet(st / "600001.parquet", index=False)
+    dates = pd.bdate_range("2024-01-02", periods=3)
+    p = load_cached_st_panel(tmp_path, dates, ["600000", "600001"])
+    assert p.loc[pd.Timestamp("2024-01-02"), "600000"] == 0.0
+    assert p.loc[pd.Timestamp("2024-01-03"), "600000"] == 1.0
+    assert p["600001"].isna().all()

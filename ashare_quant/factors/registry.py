@@ -85,6 +85,7 @@ def compute_eligible(dataset: Dataset, panels: dict[str, pd.DataFrame], cfg: dic
             cooldown_months=int(u.get("investigation_cooldown_months", 24)),
             include_penalty=bool(u.get("exclude_penalty", False)),
             penalty_cooldown_months=int(u.get("penalty_cooldown_months", 12)),
+            include_related=bool(u.get("investigation_include_related", False)),
         )
         ok = ok & (~inv_mask)
     keep = [c for c in codes if c not in excl]

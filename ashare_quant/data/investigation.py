@@ -27,8 +27,8 @@ logger = logging.getLogger("ashare_quant.investigation")
 INVESTIGATION_PATTERN = r"立案|被调查|调查通知书|涉嫌.{0,8}违法违规"
 PENALTY_PATTERN = r"行政处罚|事先告知书|监管函|警示函|纪律处分|公开谴责"
 KEYWORDS = INVESTIGATION_PATTERN + "|" + PENALTY_PATTERN
-SEARCH_TERMS = ["立案", "行政处罚", "事先告知书"]
-RAW_COLUMNS = ["date", "code", "name", "title", "category", "url"]
+SEARCH_TERMS = ["立案", "调查通知书", "涉嫌违法违规", "行政处罚", "事先告知书"]
+RAW_COLUMNS = ["date", "code", "name", "title", "category", "url", "scope"]
 
 
 def classify_title(title: str) -> str:
@@ -37,6 +37,27 @@ def classify_title(title: str) -> str:
     if re.search(PENALTY_PATTERN, title or ""):
         return "penalty"
     return "other"
+
+
+_RELATED_ACTOR = re.compile(r"控股股东|实际控制人|股东|董事|监事|高级管理人员|高管|子公司|参股公司")
+_ISSUER_DIRECT = re.compile(r"(?<!子)(?<!参股)(?<!控股子)公司(?:及.{0,6})?(?:收到|被|涉嫌|于|股票|拟|将|向)")
+_ISSUER_WITH_OTHER = re.compile(r"(?:公司|本公司)(?:及|与|和).{0,10}(?:控股股东|实际控制人|股东|子公司|董事|监事|高管)")
+
+
+def classify_scope(title: str) -> str:
+    """区分“上市公司本体被立案/处罚”与“股东/实控人/高管/子公司等关联方”。
+    返回 'issuer'（含公司本体）或 'related'（仅关联方）。"""
+    t = title or ""
+    if not _RELATED_ACTOR.search(t):
+        return "issuer"
+    if _ISSUER_WITH_OTHER.search(t):
+        return "issuer"
+    if _ISSUER_DIRECT.search(t) and "子公司" not in _ISSUER_DIRECT.search(t).group(0):
+        # 标题同时包含“子公司收到……”且没有公司本体表述时按关联方处理
+        if "子公司收到" in t and not re.search(r"(?<!子)公司(收到|被|涉嫌|及)", t):
+            return "related"
+        return "issuer"
+    return "related"
 
 
 def _strip_tags(s: str) -> str:
@@ -96,6 +117,7 @@ def _cninfo_search(keyword: str, start: str, end: str, page_size: int = 30, max_
                 "title": _strip_tags(str(a.get("announcementTitle") or "")),
                 "category": keyword,
                 "url": str(a.get("adjunctUrl") or ""),
+                "scope": classify_scope(_strip_tags(str(a.get("announcementTitle") or ""))),
             })
         page += 1
         time.sleep(0.15)
@@ -118,7 +140,9 @@ def fetch_investigation_events(
     coverage = f"{start}_{end}"
     if not refresh and out_path.exists() and meta_path.exists():
         try:
-            if json.loads(meta_path.read_text(encoding="utf-8")).get("coverage") == coverage:
+            cov = str(json.loads(meta_path.read_text(encoding="utf-8")).get("coverage", ""))
+            lo, hi = cov.split("_", 1)
+            if lo <= start and hi >= end:
                 df = pd.read_parquet(out_path)
                 df["date"] = pd.to_datetime(df["date"])
                 return df
@@ -141,6 +165,47 @@ def fetch_investigation_events(
     return ev
 
 
+def investigation_stats(events: pd.DataFrame, dates: pd.DatetimeIndex, codes: list[str], u: dict) -> dict:
+    """黑名单事件的量化统计（用于报告披露命中/排除数量）。"""
+    if events is None or not len(events):
+        return {"total": 0, "issuer": 0, "related": 0, "masked_stock_days": 0, "masked_codes": 0}
+    ev = events.copy()
+    if "scope" not in ev.columns:
+        ev["scope"] = ev["title"].map(classify_scope)
+    stats = {
+        "total": int(len(ev)),
+        "issuer": int((ev["scope"] == "issuer").sum()),
+        "related": int((ev["scope"] != "issuer").sum()),
+        "investigation": int((ev["event_type"] == "investigation").sum()),
+        "penalty": int((ev["event_type"] == "penalty").sum()),
+    }
+    mask = build_blacklist_mask(
+        ev, dates, codes,
+        cooldown_months=int(u.get("investigation_cooldown_months", 24)),
+        include_penalty=bool(u.get("exclude_penalty", False)),
+        penalty_cooldown_months=int(u.get("penalty_cooldown_months", 12)),
+        include_related=bool(u.get("investigation_include_related", False)),
+    )
+    stats["masked_stock_days"] = int(mask.values.sum())
+    stats["masked_codes"] = int(mask.any(axis=0).sum())
+    return stats
+
+
+def investigation_cache_covered(cache_dir: Path, start: str, end: str) -> bool:
+    """检查本地公告缓存是否覆盖 [start, end] 区间（读取 events.meta.json）。"""
+    meta_path = Path(cache_dir) / "investigation" / "events.meta.json"
+    if not meta_path.exists():
+        return False
+    try:
+        cov = json.loads(meta_path.read_text(encoding="utf-8")).get("coverage", "")
+        if "_" not in cov:
+            return False
+        lo, hi = cov.split("_", 1)
+        return lo <= start and hi >= end
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def load_investigation_events(cache_dir: Path, start: str, end: str) -> pd.DataFrame:
     """读取本地缓存的立案/处罚公告事件（不联网）。"""
     p = Path(cache_dir) / "investigation" / "events.parquet"
@@ -161,6 +226,7 @@ def build_blacklist_mask(
     cooldown_months: int = 24,
     include_penalty: bool = False,
     penalty_cooldown_months: int = 12,
+    include_related: bool = False,
 ) -> pd.DataFrame:
     """把公告事件展开成 date × code 的 PIT 黑名单面板。
 
@@ -178,6 +244,8 @@ def build_blacklist_mask(
     if include_penalty:
         allowed.add("penalty")
     ev = ev[ev["event_type"].isin(allowed)]
+    if not include_related and "scope" in ev.columns:
+        ev = ev[(ev["scope"].astype(str) == "issuer") | (ev["scope"].isna())]
     if not len(ev):
         return mask
     code_pos = {str(c): i for i, c in enumerate(codes)}

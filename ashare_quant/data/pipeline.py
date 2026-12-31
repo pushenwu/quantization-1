@@ -1,6 +1,7 @@
 """数据集装配：把行情、指数、行业、板块、事件拼成统一 Dataset。"""
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -99,7 +100,11 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
         bars["code"] = bars["code"].astype(str).str.zfill(6)
 
     indices: dict[str, pd.DataFrame] = {}
-    for sym in [dc.get("benchmark", "sh000300"), dc.get("benchmark2", "sh000905"), "sh000852"]:
+    index_symbols = [dc.get("benchmark", "sh000300"), dc.get("benchmark2", "sh000905"), "sh000852"]
+    tf_cfg = (cfg.get("portfolio", {}) or {}).get("trend_filter", {}) or {}
+    if tf_cfg.get("enabled", False) and tf_cfg.get("index"):
+        index_symbols.append(str(tf_cfg["index"]))
+    for sym in dict.fromkeys(index_symbols):
         try:
             df = src.index_daily(sym, start=start, end=end, refresh=refresh)
             df["date"] = df["date"].astype(str)
@@ -120,40 +125,103 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
     # --- point-in-time 每日 ST 状态 ---
     st_daily = None
     st_long = None
+    st_mode = "none"
+    st_stats: dict = {}
     panel_codes = sorted(bars["code"].unique().tolist()) if len(bars) else []
-    if bool(u.get("exclude_st", True)) or True:
-        try:
-            from ashare_quant.data.pit import fetch_st_history, st_mask_from_long
+    dates_idx = pd.DatetimeIndex(pd.to_datetime(calendar))
+    st_source = str(dc.get("st_source", "auto"))
+    if bool(u.get("exclude_st", True)):
+        from ashare_quant.data.pit import fetch_st_history, st_mask_from_long
 
-            # 每日 isST 覆盖全部面板股票（含历史上曾 ST 后摘帽的股票），已缓存的断点复用；
-            # 若关闭 st_all_codes，则只对“当前/最后简称含 ST/退”或“区间内退市”的股票拉取。
-            if bool(u.get("st_all_codes", True)):
-                st_candidates = list(panel_codes)
-            else:
-                st_candidates = set(_st_codes_from_names(stock_list))
-                if basic is not None:
-                    from ashare_quant.utils import normalize_code as _nc
+        if st_source in ("auto", "baostock"):
+            try:
+                if bool(u.get("st_all_codes", True)):
+                    st_candidates = list(panel_codes)
+                else:
+                    st_candidates = set(_st_codes_from_names(stock_list))
+                    if basic is not None:
+                        from ashare_quant.utils import normalize_code as _nc
 
-                    b2 = basic[(basic["type"] == "1")].copy()
-                    b2["code"] = b2["code"].map(_nc)
-                    st_candidates |= _st_codes_from_names(b2.rename(columns={"code_name": "name"}))
-                    dl = b2[(b2["outDate"] != "") & (b2["outDate"] >= start) & (b2["outDate"] <= end)]
-                    st_candidates |= set(dl["code"].astype(str))
-                st_candidates = [c for c in panel_codes if c in st_candidates]
-            logger.info("需拉取每日 ST 状态的候选股票: %d 只", len(st_candidates))
-            st_long = fetch_st_history(cache_dir, st_candidates, start, end, refresh=refresh)
-            dates_idx = pd.DatetimeIndex(pd.to_datetime(calendar))
-            st_daily = st_mask_from_long(st_long, dates_idx, panel_codes)
-            logger.info("每日 ST 状态面板: %s，ST 股票日占比 %.3f%%",
-                        st_daily.shape, 100.0 * float(st_daily.values.mean()) if st_daily.size else 0.0)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("每日 ST 状态拉取失败，退回快照口径: %s", exc)
-            st_daily = pd.DataFrame(
-                False, index=pd.DatetimeIndex(pd.to_datetime(calendar)), columns=panel_codes
-            )
+                        b2 = basic[(basic["type"] == "1")].copy()
+                        b2["code"] = b2["code"].map(_nc)
+                        st_candidates |= _st_codes_from_names(b2.rename(columns={"code_name": "name"}))
+                        dl = b2[(b2["outDate"] != "") & (b2["outDate"] >= start) & (b2["outDate"] <= end)]
+                        st_candidates |= set(dl["code"].astype(str))
+                    st_candidates = [c for c in panel_codes if c in st_candidates]
+                logger.info("需拉取每日 ST 状态的候选股票: %d 只", len(st_candidates))
+                st_long = fetch_st_history(cache_dir, st_candidates, start, end, refresh=refresh)
+                if not len(st_long) or int(st_long["is_st"].astype(bool).sum()) == 0:
+                    raise RuntimeError("baostock 每日 isST 无有效非空数据")
+                st_daily = st_mask_from_long(st_long, dates_idx, panel_codes)
+                st_mode = "daily_isST"
+                st_stats = {
+                    "st_rows": int(len(st_long)),
+                    "st_codes_nonempty": int(st_long["code"].nunique()),
+                    "st_stock_days": int(st_long["is_st"].astype(bool).sum()),
+                }
+                logger.info("每日 ST 状态面板（baostock isST）: %s，ST 股票日占比 %.3f%%",
+                            st_daily.shape, 100.0 * float(st_daily.values.mean()) if st_daily.size else 0.0)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("baostock 每日 isST 不可用（%s），尝试用交易所公告重建 PIT ST 状态", exc)
+                st_daily = None
+        if st_daily is None and st_source in ("auto", "announcements"):
+            try:
+                from ashare_quant.data.st_events import (
+                    build_st_daily_from_events,
+                    fetch_st_events,
+                    load_st_events,
+                )
+
+                st_lookback = (pd.Timestamp(start) - pd.DateOffset(years=3)).strftime("%Y-%m-%d")
+                st_events_cache = cache_dir / "st_events" / "events.meta.json"
+                covered = False
+                if st_events_cache.exists():
+                    try:
+                        cov = json.loads(st_events_cache.read_text(encoding="utf-8")).get("coverage", "")
+                        lo, hi = cov.split("_", 1)
+                        covered = lo <= st_lookback and hi >= end
+                    except Exception:  # noqa: BLE001
+                        covered = False
+                if refresh or not covered or bool(dc.get("fetch_st_events", False)):
+                    try:
+                        fetch_st_events(cache_dir, st_lookback, end, refresh=refresh)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("ST 公告重建数据拉取失败，尝试读取已有缓存: %s", exc)
+                ev_st = load_st_events(cache_dir, st_lookback, end)
+                st_daily, st_stats = build_st_daily_from_events(
+                    ev_st, dates_idx, panel_codes,
+                    removal_delay_days=int(dc.get("st_removal_delay_days", 3)),
+                )
+                if st_stats.get("st_stock_days", 0) > 0:
+                    st_mode = "announcements_PIT"
+                    # 若本地已有非空的 baostock 每日 isST 缓存（如部分股票），在对应日期/股票上覆盖公告重建值
+                    try:
+                        from ashare_quant.data.pit import load_cached_st_panel
+
+                        overlay = load_cached_st_panel(cache_dir, dates_idx, panel_codes)
+                        m = overlay.notna()
+                        if m.values.any():
+                            st_daily = st_daily.where(~m, overlay.fillna(0).astype(bool))
+                            st_stats["baostock_overlay_codes"] = int(m.any(axis=0).sum())
+                            st_stats["baostock_overlay_stock_days"] = int(m.values.sum())
+                            st_mode = "announcements_PIT+baostock_overlay"
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("baostock ST 缓存叠加失败（不影响公告重建口径）: %s", exc)
+                    logger.info("每日 ST 状态面板（%s）: %s，ST 股票日占比 %.3f%%，涉及 %d 只",
+                                st_mode, st_daily.shape, 100.0 * float(st_daily.values.mean()) if st_daily.size else 0.0,
+                                st_stats.get("codes_with_st", 0))
+                else:
+                    raise RuntimeError("公告重建 ST 数据为空")
+            except Exception as exc:  # noqa: BLE001
+                logger.error("公告重建 ST 状态失败: %s", exc)
+                st_daily = None
+        if st_daily is None:
+            logger.warning("ST 状态全部不可用，退回股票名称快照口径（仅当前 ST，历史覆盖不完整）")
+            st_daily = pd.DataFrame(False, index=dates_idx, columns=panel_codes)
             snap_st = _st_codes_from_names(stock_list) & set(panel_codes)
             if snap_st:
                 st_daily.loc[:, sorted(snap_st)] = True
+            st_mode = "snapshot_fallback"
 
     # THS 板块指数接口对长区间不稳定（分页/历史深度受限），只取近一年用于板块动量快照
     ths_start = (pd.Timestamp(end) - pd.Timedelta(days=400)).strftime("%Y-%m-%d")
@@ -170,19 +238,35 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
         except Exception as exc:  # noqa: BLE001
             logger.warning("THS 概念指数失败: %s", exc)
 
-    # --- 立案调查/处罚公告（PIT 黑名单数据源），优先读本地缓存 ---
+    # --- 立案调查/处罚公告（PIT 黑名单数据源）：读取时向前多看整个冷却期，避免丢失数据起点前仍在冷却期的公告 ---
     inv_events = None
     try:
-        from ashare_quant.data.investigation import fetch_investigation_events, load_investigation_events
+        from ashare_quant.data.investigation import (
+            fetch_investigation_events,
+            investigation_cache_covered,
+            load_investigation_events,
+        )
 
-        inv_events = load_investigation_events(cache_dir, start, end)
-        if not len(inv_events) and bool(dc.get("fetch_investigation", False)):
+        cooldown_months = int(u.get("investigation_cooldown_months", 24))
+        if bool(u.get("exclude_penalty", False)):
+            cooldown_months = max(cooldown_months, int(u.get("penalty_cooldown_months", 12)))
+        inv_lookback_start = (pd.Timestamp(start) - pd.DateOffset(months=cooldown_months + 1)).strftime("%Y-%m-%d")
+        need_fetch = bool(dc.get("fetch_investigation", False)) or refresh
+        covered = investigation_cache_covered(cache_dir, inv_lookback_start, end)
+        if need_fetch:
             inv_events = fetch_investigation_events(
-                cache_dir, start, end, workers=int(dc.get("workers", 8)), refresh=refresh
+                cache_dir, inv_lookback_start, end, workers=int(dc.get("workers", 8)), refresh=refresh
             )
+        else:
+            if not covered:
+                logger.warning(
+                    "立案调查公告缓存未覆盖 %s ~ %s，可能漏掉部分历史冷却期公告（可用 fetch_investigation=true 或 fetch-investigation 命令补齐）",
+                    inv_lookback_start, end,
+                )
+            inv_events = load_investigation_events(cache_dir, inv_lookback_start, end)
         if inv_events is not None and len(inv_events):
             inv_events = inv_events[
-                (inv_events["date"] >= pd.Timestamp(start)) & (inv_events["date"] <= pd.Timestamp(end))
+                (inv_events["date"] >= pd.Timestamp(inv_lookback_start)) & (inv_events["date"] <= pd.Timestamp(end))
             ].reset_index(drop=True)
     except Exception as exc:  # noqa: BLE001
         logger.warning("立案调查公告读取失败: %s", exc)
@@ -191,7 +275,8 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
     st_codes = _st_codes_from_names(stock_list)
     meta = {
         "source": "akshare",
-        "st_mode": "daily_isST" if st_daily is not None else "snapshot_fallback",
+        "st_mode": st_mode,
+        "st_stats": st_stats,
         "universe_mode": "pit_including_delisted_and_st" if basic is not None else "current_list_fallback",
         "n_delisted_in_period": int(
             (basic[(basic["type"] == "1") & (basic["outDate"] != "") & (basic["outDate"] >= start) & (basic["outDate"] <= end)].shape[0])
@@ -205,7 +290,7 @@ def build_dataset(cfg: dict[str, Any], refresh: bool = False) -> Dataset:
         "events_rows": int(len(events)),
         "industry_rows": int(len(industry_map)),
         "investigation_events": int(len(inv_events)) if inv_events is not None else 0,
-        "st_codes_covered": int(len(st_candidates)) if st_daily is not None else 0,
+        "st_codes_covered": int(st_stats.get("codes_with_st", st_stats.get("st_codes_nonempty", 0))),
     }
     return Dataset(
         bars=bars,

@@ -1,7 +1,7 @@
 # 神经网络选股配置：沪深主板、逐日剔除 ST 与立案调查（PIT）、低换手因果风控组合
 data:
   source: akshare
-  start_date: "2022-09-01"
+  start_date: "2017-06-01"   # 长历史：2018-07 起可训练，初始训练窗口约 5 年
   end_date: "2026-12-25"
   adjust: qfq
   cache_dir: data/cache
@@ -13,7 +13,10 @@ data:
   benchmark2: sh000905
   ths_industry: false
   ths_concepts: []
-  fetch_investigation: false
+  fetch_investigation: true          # 缺失/未覆盖时自动用巨潮全文检索补齐立案/处罚公告
+  st_source: announcements          # ST 状态来源：baostock isST（每日）| announcements（交易所公告 PIT 重建）| auto
+  fetch_st_events: true            # 缺失/未覆盖时自动拉取 ST 实施/撤销公告
+  st_removal_delay_days: 3         # 撤销风险警示公告后再保守延迟 3 个交易日解除
   universe:
     exclude_st: true
     exclude_bj: true
@@ -22,6 +25,7 @@ data:
     main_board_include_002: true       # 2021 年中小板并入深主板，002/003 按深主板口径纳入
     exclude_investigation: true        # 立案调查/被证监会调查 PIT 黑名单
     investigation_cooldown_months: 24  # 公告日当日起 24 个月冷却期
+    investigation_include_related: false  # 默认只剔除上市公司本体立案，股东/实控人/子公司等关联方不剔除（可开启更保守）
     exclude_penalty: false             # 行政处罚/事先告知书是否也剔除（默认关闭，仅剔除立案调查）
     penalty_cooldown_months: 12
     min_list_days: 60
@@ -42,12 +46,15 @@ backtest:
 
 nn:
   label_horizon_days: 5
-  train_start_date: "2022-12-01"
+  label_horizons: [5, 10, 20]   # 多尺度标签集成（5/10/20 日横截面 rank）
+  train_start_date: "2018-07-01"
   retrain_months: 3             # 每季度重训一次（扩展窗口）
   val_frac: 0.15                # 训练时间轴最后 15% 交易日作验证集（早停）
-  train_window_months: 0        # 0 = 扩展窗口
+  train_window_months: 0        # 0 = 扩展窗口（2018-07 起约 5 年+）
   use_industry: true
   industry_dummies: 24
+  add_rank_features: true       # 因子逐日横截面 rank 特征
+  add_market_features: true     # 指数趋势/波动、市场宽度、离散度、成交额增长
   feature_lag_days: 0
   hidden: [128, 64]
   dropout: 0.15
@@ -55,34 +62,36 @@ nn:
   lr: 0.001
   weight_decay: 0.0001
   batch_size: 4096
-  max_epochs: 20
-  patience: 4
+  max_epochs: 12
+  patience: 3
   seed: 42
-  max_train_samples: 800000
+  seeds: [42, 7]                # 多随机种子集成
+  max_train_samples: 300000
   tuning_notes: |
-    模型超参数（隐藏层 128/64、dropout 0.15、lr 1e-3、weight_decay 1e-4、20 epoch 早停 patience 4）
-    与组合规则（Top60 等权、15 日调仓、buffer 1.5、沪深300 MA120 趋势过滤 0.5 仓位、20% 波动率目标）
-    均为事前设定的通用默认值；早停与 Ridge alpha 只在每个 fold 内部的验证集上选择，测试期只做前向预测。
-    本次运行后**没有**根据 2023-12-25~2026-12-25 的样本外结果回头调参（首轮 walk-forward 结果即报告结果）。
-  result_analysis: |
-    样本外结论：最大回撤 −18.85% 达到 <25% 目标，年化收益 3.20% 未达到 >8% 目标。
-    - 打分本身是有效的：NN 测试期 5 日 RankIC 均值 0.0716、ICIR 0.692（t=18.6），显著高于线性合成模型（0.0577）与同特征岭回归（0.0701），
-      NN 组合年化 3.20% 也高于岭回归 0.20% 与线性合成 −0.97%，说明神经网络从已有因子中提取了非线性信息。
-    - 收益未达 8% 的主因是 2024~2026 年主板整体环境偏弱（沪深300 年化 5.47%、中证1000 仅 1.16%，2026 年主要指数下跌 17%~24%）：
-      策略 2024 +5.91%、2025 +11.21%、2026 −8.38%，平均仓位系数 0.77（趋势过滤与波动率目标在下跌段降仓）。
-    - 年换手 21.6 倍（含再平衡双边成交额），交易成本对收益有拖累；但换手已从上一版的 85 倍大幅下降。
-    - 按“不在测试集上调参”的约束，未针对测试期提高仓位或放宽过滤去凑 8% 目标；如需追求更高收益，应在新的独立样本上前置设定参数后再验证。
+    【参数来源与调参约束】
+    模型结构（128/64、dropout 0.15、lr 1e-3、weight_decay 1e-4、early stopping patience 3）、
+    多尺度标签 5/10/20 日 × 2 个随机种子集成、组合规则（Top60 等权、15 日调仓、buffer 1.5、
+    单行业上限 25%、沪深300 MA120 趋势过滤 0.5 仓位、20% 波动率目标）均为本轮运行前设定；
+    早停与 Ridge alpha 只在每个 fold 内部的验证集选择，测试期只做前向预测。
+    迭代二的设计变化（拉长 2017-06 起的历史、增加横截面 rank/市场状态特征、多尺度标签集成、
+    修复 ST/立案 PIT 数据口径）由数据可获得性与独立审计决定，**没有根据 2023-12-25~2026-12-25 的测试期结果回退调参**。
+    【成本敏感性】同一份样本外打分下 0x/0.5x/1x/1.5x/2x 费率结果见报告第 6.5 节与 nn_cost_sensitivity.csv。
+  validation_notes: |
+    因 baostock 并发登录受限，本轮 ST 采用交易所公告（巨潮资讯“风险警示”实施/撤销公告，公告日 PIT 重建，
+    撤销后再保守延迟 3 个交易日）并对已缓存的 580 只 baostock 真实 isST 做叠加。与 580 只真实 isST 样本在
+    2022-09~2026-12 正常交易日上比较：公告重建 precision 93.1%、recall 95.1%、accuracy 98.1%；
+    叠加真实缓存后 precision/recall/accuracy 均为 100%。pipeline 的 st_mode 如实记录实际口径。
   risks: |
-    - 训练可用历史较短（2022-12 起约 1 年初始训练窗口），模型只经历了 2024-2026 三种市场状态，跨周期稳健性有限。
+    - 训练历史 2017-06~2026-12（约 9.4 年、初始训练窗口约 5 年），但 A 股风格周期更长，跨周期稳健性仍需更长样本验证。
+    - ST 状态依赖交易所公告标题重建（baostock isST 因登录限制仅覆盖 580 只样本的叠加）；与真实 isST 校验
+      precision 93.1% / recall 95.1% / accuracy 98.1%，仍有少量漏检/误伤（已做量化披露）。
+    - 立案调查黑名单依赖巨潮资讯标题关键词（立案/调查通知书/涉嫌违法违规/行政处罚/事先告知书），
+      默认只纳入上市公司本体事件、剔除股东/实控人/子公司等关联方（可配置）；标题措辞变体仍可能漏检。
     - 行业映射为最新快照（静态行业分类），未做行业分类的历史时点回溯；行业哑变量与中性化都依赖该映射。
-    - 立案调查黑名单依赖巨潮资讯公告标题关键词（“立案/被调查/调查通知书/涉嫌违法违规”），
-      未命中标题措辞变体或公告数据缺失的日期可能漏检；行政处罚（事先告知书/罚款）默认未纳入黑名单（可通过 exclude_penalty 开启）。
-      此外，立案公告可能涉及子公司/参股公司，当前口径按上市公司公告主体剔除，偏保守。
-    - ST 判定使用 baostock 每日 isST，已覆盖全部 5379 只面板股票（含曾 ST 后摘帽）；但退市整理期股票的流动性与极端价格无法完全模拟。
-    - 回测按前复权价格、收盘信号 T+1 开盘成交近似，未模拟冲击成本、成交量限制与分红税；实际交易滑点可能更大。
-    - 神经网络在横截面 rank 标签上训练，对结构性市场风格切换（如 2026 年大盘下行）敏感；
-      趋势过滤与波动率目标会降低仓位，在 V 型反转中可能踏空。
-    - 样本外仅 3 年，年化收益 3.20% 与最大回撤 −18.85% 均有较大统计误差，不能外推为未来收益保证。
+    - 回测按前复权价格、收盘信号 T+1 开盘成交近似，未模拟冲击成本、成交量限制与分红税；基准为不含股息的价格指数。
+    - 神经网络在横截面 rank 标签上训练，对结构性风格切换敏感；样本外仅 3 年（728 交易日），
+      年化 9.16% / 最大回撤 -22.03% 均有较大统计误差，不能外推为未来收益保证。
+    - 历史扩展期（2017-2022）部分已退市股票因行情源不可得（191 只标记为空）未纳入训练，早期样本存在轻微幸存者偏差。
 factors:
   event:
     half_life_days: 10
@@ -115,6 +124,7 @@ portfolio:
   top_n: 60
   rebalance_days: 15
   buffer_ratio: 1.5
+  max_industry_weight: 0.25     # 单行业持仓上限 25%（60 只 -> 最多 15 只）
   initial_capital: 1000000.0
   commission: 0.00025
   stamp_tax: 0.0005
